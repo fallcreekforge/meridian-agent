@@ -17,7 +17,7 @@ pub struct MeridianSender {
    #[expect(dead_code)]
    client:   Box<dyn MeridianClient>,
    #[expect(dead_code)]
-   dispatch: Box<dyn Dispatch>,
+   dispatch: Dispatch,
 }
 
 #[bon::bon]
@@ -25,7 +25,7 @@ impl MeridianSender {
    /// Creates a sender with an injected client and outbox dispatch handle.
    #[builder(start_fn = builder)]
    #[must_use]
-   pub fn new(client: Box<dyn MeridianClient>, dispatch: Box<dyn Dispatch>) -> Self {
+   pub fn new(client: Box<dyn MeridianClient>, dispatch: Dispatch) -> Self {
       Self { client, dispatch }
    }
 }

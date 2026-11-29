@@ -80,7 +80,7 @@ requested by the producer. `SteamSource` requests a connection and owns an injec
 commits open and close independently. Closing requires an open status, a start time, and a
 missing end time. Store operations can also compose the batch SQL with other writes in a
 single transaction.
-`Dispatch` and `SteamClient` are marker contracts.
+`SteamClient` is a marker contract.
 `SteamSource::poll` returns the typed unavailable error. Writes for collected data and dispatch
 database operations remain planned.
 The Steam API reference describes upstream contracts and collection design requirements;
@@ -104,8 +104,9 @@ SyncEngine
 ```
 
 `MeridianSender` is the customer-side `Sender` adapter for Meridian Cloud. It owns an injected
-`Dispatch` handle and `MeridianClient` marker. `SenderContext` carries the Meridian Cloud
-credential for a flush. `MeridianSender::flush` returns a dispatch-unavailable error.
+`Dispatch` handle backed by the shared outbox and a `MeridianClient` marker. `SenderContext`
+carries the Meridian Cloud credential for a flush. `MeridianSender::flush` returns a
+dispatch-unavailable error.
 The CLI supplies a placeholder implementation of the client marker.
 The local store binds a database to one studio and agent through `Outbox::register_agent`.
 `Outbox::enqueue` copies those IDs into the V1 envelope and stores a new message UUID
@@ -114,7 +115,7 @@ remain planned.
 
 ```text
 SenderContext (Meridian Cloud credential) ──► MeridianSender::flush
-                                               ├── owns Dispatch handle
+                                               ├── owns Dispatch handle for the shared outbox
                                                └── owns MeridianClient marker
 ```
 
@@ -146,7 +147,7 @@ embedded seeds.sql ─────────► insert missing lookup rows
                                │                                    ├──► open batch transaction
                                │                                    └──► close batch transaction
                                ├──► Outbox::steam_ingestion_handler → SteamIngest
-                               ├──► Outbox::dispatch_handler → Dispatch for selected platforms
+                               ├──► Outbox::dispatch_handler → Dispatch for the shared outbox
                                └──► Outbox::connection → pooled SQLite connection
 ```
 
@@ -221,9 +222,10 @@ The local core remains platform-neutral and depends on the credential and platfo
 contracts. The engine uses the outbox directly and injects a pooled SQLite connection into
 concrete producers such as `SteamSource` for ad-hoc SQL. Platform adapters use concrete ingestion
 handles for their collected data and a shared batch lifecycle handler. The store owns the SQL
-for ingestion, batch lifecycle, and dispatch operations. Dispatch owns the local claim and
-acknowledgement transactions. Related batch writes join the transaction that changes delivery
-state. The cloud request runs between those transactions.
+for ingestion, batch lifecycle, and dispatch operations. Dispatch selects pending messages
+across platforms with SQL on the shared outbox and owns the local claim and acknowledgement
+transactions. Related batch writes join the transaction that changes delivery state. The cloud
+request runs between those transactions.
 Within the workspace, `meridian-store::types` declares the shared identifiers, supported-platform
 values, and versioned envelope types, and the crate root re-exports them for platform and local
 crates. The shared re-exported surface is `StudioId`, `AgentId`, `MessageId`,
@@ -237,7 +239,7 @@ Types are shared by meaning rather than by field similarity:
 | `GameConfig` | CLI configuration: a title name and its selected platforms, before ID resolution. |
 | `PlatformGame` | Shared discovery record: a resolved platform game ID and name; the producer supplies platform context. |
 | `GameV1` | Shared V1 outbound allowlist: platform, resolved ID, and name. Separate from discovery records. |
-| `Platform` | One shared enum used by configuration, producers, dispatch, and protocol records. |
+| `Platform` | One shared enum used by configuration, producers, and protocol records. |
 | `StudioId`, `PlatformGameId` | Distinct shared string identifiers; studio and game identities are not interchangeable. |
 | `AgentId` | UUID identifying a registered agent across restarts. |
 | `MessageId` | UUID identifying a persisted envelope across delivery attempts. |

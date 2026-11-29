@@ -141,13 +141,9 @@ async fn run_agent(
    let selected_platforms = games.iter().flat_map(|game| game.platforms.iter().copied());
    let producers = create_sources(selected_platforms, &outbox)
       .map_err(|error| format!("Could not create sources: {error}"))?;
-   let platforms: Vec<_> = producers
-      .iter()
-      .map(|producer| producer.platform())
-      .collect();
    let sender = MeridianSender::builder()
       .client(Box::new(UnavailableMeridianClient))
-      .dispatch(outbox.dispatch_handler(&platforms))
+      .dispatch(outbox.dispatch_handler())
       .build();
    let engine = SyncEngine::builder()
       .credential_store(Arc::new(credential_store))

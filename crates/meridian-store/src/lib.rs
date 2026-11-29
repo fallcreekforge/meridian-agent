@@ -100,13 +100,10 @@ impl Outbox {
       SteamIngest::new(self.pool.clone())
    }
 
-   /// Creates a dispatch handler for the supplied platforms.
+   /// Creates a dispatch handle backed by the shared outbox pool.
    #[must_use]
-   pub fn dispatch_handler(&self, platforms: &[Platform]) -> Box<dyn Dispatch> {
-      Box::new(dispatch::CombinedDispatcher::new(
-         self.pool.clone(),
-         platforms,
-      ))
+   pub fn dispatch_handler(&self) -> Dispatch {
+      Dispatch::new(self.pool.clone())
    }
 
    /// Checks out a pooled connection for the engine to inject into a producer
