@@ -2,6 +2,7 @@ use serde::{
    Deserialize,
    Serialize,
 };
+use uuid::Uuid;
 
 /// Identifies a studio in Meridian.
 #[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
@@ -16,6 +17,34 @@ impl StudioId {
    #[must_use]
    pub fn as_str(&self) -> &str {
       &self.0
+   }
+}
+
+/// Identifies a registered Meridian Agent across restarts.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct AgentId(Uuid);
+
+impl From<Uuid> for AgentId {
+   fn from(value: Uuid) -> Self {
+      Self(value)
+   }
+}
+
+impl From<AgentId> for Uuid {
+   fn from(value: AgentId) -> Self {
+      value.0
+   }
+}
+
+/// Identifies one persisted sync message across delivery attempts.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct MessageId(Uuid);
+
+impl From<Uuid> for MessageId {
+   fn from(value: Uuid) -> Self {
+      Self(value)
    }
 }
 

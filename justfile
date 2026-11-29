@@ -46,11 +46,11 @@ check:
 
 # Build the Linux release package.
 build:
-   nix build .#meridian-client
+   nix build .#meridian-agent
 
 # Cross-compile the Windows x86-64 GNU release package.
 build-windows:
-   nix build .#meridian-client-windows-x86_64
+   nix build .#meridian-agent-windows-x86_64
 
 # Validate a schema in memory and reject foreign-key violations.
 db-schema-check $schema_path="crates/meridian-store/schema.sql":
@@ -76,6 +76,10 @@ db-diff $database_path=".local/meridian.db":
 # Preview and confirm changes to match schema.sql without updating migration history.
 db-apply $database_path=".local/meridian.db":
    atlas schema apply --url $"sqlite://file:($env.database_path | path expand | url encode)" --to file://crates/meridian-store/schema.sql --dev-url "sqlite://dev?mode=memory"
+
+# Validate the declarative schema before the first supported database release.
+db-schema-bootstrap-check: db-schema-check
+   let files = (glob crates/meridian-store/migrations/* | where {|path| ($path | path basename) != ".gitkeep" }); if ($files | is-not-empty) { error make {msg: "Keep the migrations directory empty until the first supported database release."} }
 
 # Generate a migration from refreshed origin/main, independently of local database drift.
 db-migration $name:

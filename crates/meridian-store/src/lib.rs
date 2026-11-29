@@ -1,14 +1,16 @@
-//! SQLx-backed SQLite persistence and shared persisted contracts for Meridian
-//! Client.
+//! SQLx-backed persistence and shared contracts for Meridian Agent.
 
 use std::path::Path;
 
 use sqlx::{
+   Sqlite,
    SqlitePool,
+   Transaction,
    migrate::{
       MigrateError,
       Migrator,
    },
+   pool::PoolConnection,
    sqlite::{
       SqliteConnectOptions,
       SqlitePoolOptions,
@@ -16,20 +18,27 @@ use sqlx::{
 };
 use thiserror::Error;
 
+mod batches;
 pub mod dispatch;
 pub mod ingest;
 mod migrations;
+mod registration;
 pub mod types;
 
 #[cfg(test)] mod database_tests;
 
-// TODO: `meridian-types` should be a seperate package
-// allowing for both `meridian-client` and `meridian-cloud` to share the same
-// domain type definitions.
+pub use batches::{
+   BatchProcessError,
+   BatchProcessHandler,
+};
 pub use dispatch::Dispatch;
-pub use ingest::Ingest;
+pub use ingest::steam::Ingestion as SteamIngest;
+pub use registration::AgentRegistration;
+pub use sqlx::SqliteConnection;
 pub use types::{
+   AgentId,
    GameV1,
+   MessageId,
    Platform,
    PlatformGame,
    PlatformGameId,
@@ -38,23 +47,85 @@ pub use types::{
    SyncEnvelopeV1,
 };
 
-/// `Outbox` is responsible for schema migrations
-/// along with providing Ingestion and Dispatch handles.
+/// A SQLite connection checked out from the outbox pool.
+pub type PooledSqliteConnection = PoolConnection<Sqlite>;
+
+/// A SQLite transaction shared by related store operations.
+pub type SqliteTransaction<'connection> = Transaction<'connection, Sqlite>;
+
+/// Owns the SQLite connection pool for local persistence.
 pub struct Outbox {
-   // combined_collector: CombinedCollector,
-   #[cfg_attr(not(test), expect(dead_code))]
    pool: SqlitePool,
 }
 
 impl Outbox {
-   /// Opens an existing SQLite database and applies its bundled pending
-   /// migrations.
+   /// Opens an existing SQLite file and initializes its schema if it is empty.
+   ///
+   /// Populated databases must have a schema record that matches this build.
    pub async fn open(path: impl AsRef<Path>) -> Result<Self, OutboxError> {
-      Self::open_with_migrator(path.as_ref(), &migrations::BUNDLED).await
+      match Self::open_with_migrator(path.as_ref(), &migrations::BOOTSTRAP, migrations::SEEDS).await
+      {
+         Err(OutboxError::Migration(
+            MigrateError::VersionMissing(_) | MigrateError::VersionMismatch(_),
+         )) => Err(OutboxError::IncompatibleDevelopmentSchema),
+         result => result,
+      }
    }
 
-   async fn open_with_migrator(path: &Path, migrator: &Migrator) -> Result<Self, OutboxError> {
-      migrations::apply(path, migrator).await?;
+   /// Loads the enrollment identity bound to the database, if any.
+   pub async fn agent_registration(&self) -> Result<Option<AgentRegistration>, OutboxError> {
+      AgentRegistration::load(&self.pool).await
+   }
+
+   /// Binds the database to a studio and agent. Repeating the same binding
+   /// succeeds, and changing either ID requires a fresh database.
+   pub async fn register_agent(&self, registration: &AgentRegistration) -> Result<(), OutboxError> {
+      let mut transaction = self.begin_write().await?;
+      registration.bind(&mut transaction).await?;
+      transaction.commit().await?;
+      Ok(())
+   }
+
+   /// Checks out a connection for ad-hoc SQL.
+   ///
+   /// Dropping the connection returns it to the pool.
+   pub async fn connection(&self) -> Result<PooledSqliteConnection, OutboxError> {
+      Ok(self.pool.acquire().await?)
+   }
+
+   /// Starts an immediate write transaction on one pooled connection.
+   ///
+   /// Commit or roll back after the related database operations finish.
+   pub async fn begin_write(&self) -> Result<SqliteTransaction<'_>, OutboxError> {
+      Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+   }
+
+   /// Persists a serialized protocol envelope in the caller's transaction.
+   pub(crate) async fn insert_pending_message(
+      transaction: &mut SqliteTransaction<'_>,
+      source_batch_process_id: i64,
+      payload: &str,
+   ) -> Result<(), sqlx::Error> {
+      sqlx::query(
+         "INSERT INTO mer_outbox_message (source_batch_process_id, payload, delivery_state_id)
+          VALUES (?1, ?2, (
+             SELECT delivery_state_id FROM mer_delivery_state
+             WHERE name = 'pending' ORDER BY delivery_state_id LIMIT 1
+          ))",
+      )
+      .bind(source_batch_process_id)
+      .bind(payload)
+      .execute(&mut **transaction)
+      .await?;
+      Ok(())
+   }
+
+   async fn open_with_migrator(
+      path: &Path,
+      migrator: &Migrator,
+      seeds: &'static str,
+   ) -> Result<Self, OutboxError> {
+      migrations::apply(path, migrator, seeds).await?;
       let options = SqliteConnectOptions::new()
          .filename(path)
          .foreign_keys(true);
@@ -62,21 +133,28 @@ impl Outbox {
 
       Ok(Self { pool })
    }
-
-   // TODO: Dispatch/Ingestion Handles
 }
 
 #[derive(Debug, Error)]
 pub enum OutboxError {
+   #[error("This database is bound to a different studio or agent. Use a fresh database.")]
+   RegistrationConflict,
+   #[error("Register this database to a studio and agent before queueing messages.")]
+   AgentNotRegistered,
+   #[error("Application {0} is missing the platform game ID or name required for sync.")]
+   MissingGameMetadata(i64),
+   #[error("The database contains an invalid registered agent ID.")]
+   InvalidRegisteredAgentId(#[source] uuid::Error),
+   #[error("Could not encode the sync envelope.")]
+   EnvelopeEncoding(#[from] serde_json::Error),
    #[error(transparent)]
    Sqlx(#[from] sqlx::Error),
    #[error(transparent)]
    Migration(#[from] MigrateError),
-   #[error(
-      "Database has schema without SQLx migration history; use an empty database or restore a \
-       versioned backup."
-   )]
+   #[error("The database has no recorded schema. Use a fresh database path.")]
    UnversionedDatabase,
+   #[error("The database schema differs from this build. Use a fresh database path.")]
+   IncompatibleDevelopmentSchema,
    #[error("Migration would leave foreign-key violations; the migration batch was rolled back.")]
    ForeignKeyViolation,
    #[error("Migration {0} disables transactions; SQLite startup migrations must be transactional.")]

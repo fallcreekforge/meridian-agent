@@ -28,7 +28,6 @@ impl FileCredentialStore {
 
 impl CredentialStore for FileCredentialStore {
    fn get(&self, key: CredentialKey) -> &SecretString {
-      // TODO: Change these to be asynchronous operations
       match key {
          CredentialKey::SteamPublisher => &self.config.steam_publisher_web_api_key,
          CredentialKey::SteamFinancial => &self.config.steam_financial_web_api_key,

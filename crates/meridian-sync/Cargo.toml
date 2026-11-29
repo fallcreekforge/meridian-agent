@@ -1,5 +1,5 @@
 [package]
-name                   = "meridian-local"
+name                   = "meridian-sync"
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true
@@ -10,8 +10,10 @@ repository.workspace   = true
 bon.workspace                       = true
 meridian-credential-store.workspace = true
 meridian-platform.workspace         = true
+meridian-store.workspace            = true
 thiserror.workspace                 = true
 tokio.workspace                     = true
+tracing.workspace                   = true
 
 [dev-dependencies]
 async-trait.workspace = true

@@ -1,6 +1,7 @@
 mod application;
 
 pub(super) use application::{
-   BUNDLED,
+   BOOTSTRAP,
+   SEEDS,
    apply,
 };

@@ -10,35 +10,93 @@ use super::support::TestDatabase;
 use crate::{
    Outbox,
    OutboxError,
-   migrations::BUNDLED,
 };
 
 const INITIAL: &str = include_str!("../../tests/fixtures/database.sql");
 const REBUILD: &str = include_str!("../../tests/fixtures/rebuild.sql");
 
 #[tokio::test]
-async fn bundled_migrations_initialize_history() {
+async fn bootstrap_records_one_schema_and_seeds_lookup_rows() {
    let database = TestDatabase::new();
-   let outbox = Outbox::open(&database.path).await.unwrap();
-   let versions: Vec<i64> =
-      sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-         .fetch_all(&outbox.pool)
+   for _ in 0..2_usize {
+      let outbox = Outbox::open(&database.path).await.unwrap();
+      let versions: Vec<i64> =
+         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&outbox.pool)
+            .await
+            .unwrap();
+      assert_eq!(versions, [0]);
+      let seeds: (bool, bool, bool) = sqlx::query_as(
+         "SELECT EXISTS (SELECT 1 FROM mer_platform WHERE name = 'steam'),
+                 EXISTS (SELECT 1 FROM mer_batch_process_status WHERE name = 'open'),
+                 EXISTS (SELECT 1 FROM mer_batch_process_status WHERE name = 'closed')",
+      )
+      .fetch_one(&outbox.pool)
+      .await
+      .unwrap();
+      assert_eq!(seeds, (true, true, true));
+      outbox.pool.close().await;
+   }
+}
+
+#[tokio::test]
+async fn bootstrap_rejects_incompatible_databases_without_changes() {
+   for name in ["0_development_schema.sql", "1_legacy_migration.sql"] {
+      let database = TestDatabase::new();
+      let original = database.migrator(&[(name, INITIAL)]).await;
+      let outbox = Outbox::open_with_migrator(&database.path, &original, "")
          .await
          .unwrap();
-   let expected: Vec<i64> = BUNDLED
-      .iter()
-      .filter(|migration| !migration.migration_type.is_down_migration())
-      .map(|migration| migration.version)
-      .collect();
-   assert_eq!(versions, expected);
-   outbox.pool.close().await;
+      sqlx::query("INSERT INTO test_parent VALUES (1, 'synthetic parent')")
+         .execute(&outbox.pool)
+         .await
+         .unwrap();
+      outbox.pool.close().await;
+
+      assert!(matches!(
+         Outbox::open(&database.path).await,
+         Err(OutboxError::IncompatibleDevelopmentSchema)
+      ));
+      let reopened = Outbox::open_with_migrator(&database.path, &original, "")
+         .await
+         .unwrap();
+      let state: (String, bool, i64) = sqlx::query_as(
+         "SELECT (SELECT name FROM test_parent WHERE id = 1),
+                 EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'mer_platform'),
+                 (SELECT count(*) FROM _sqlx_migrations)",
+      )
+      .fetch_one(&reopened.pool)
+      .await
+      .unwrap();
+      assert_eq!(state, (String::from("synthetic parent"), false, 1));
+      reopened.pool.close().await;
+   }
+}
+
+#[tokio::test]
+async fn failed_seed_rolls_back_pending_migrations_and_history() {
+   let database = TestDatabase::new();
+   let migrator = database.migrator(&[("1_initial.sql", INITIAL)]).await;
+   let seeds = "INSERT INTO test_parent VALUES (1, 'synthetic seed');
+                INSERT INTO test_parent VALUES (1, 'synthetic duplicate');";
+   let result = Outbox::open_with_migrator(&database.path, &migrator, seeds).await;
+   assert!(matches!(result, Err(OutboxError::Sqlx(_))));
+
+   let mut connection = database.connection().await;
+   let count: i64 =
+      sqlx::query_scalar("SELECT count(*) FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'")
+         .fetch_one(&mut connection)
+         .await
+         .unwrap();
+   assert_eq!(count, 0);
+   connection.close().await.unwrap();
 }
 
 #[tokio::test]
 async fn reopening_skips_applied_migrations_and_ignores_checksum_file() {
    let database = TestDatabase::new();
    let migrator = database.migrator(&[("1_initial.sql", INITIAL)]).await;
-   let outbox = Outbox::open_with_migrator(&database.path, &migrator)
+   let outbox = Outbox::open_with_migrator(&database.path, &migrator, "")
       .await
       .unwrap();
    sqlx::query("INSERT INTO test_parent VALUES (1, 'synthetic parent')")
@@ -46,7 +104,7 @@ async fn reopening_skips_applied_migrations_and_ignores_checksum_file() {
       .await
       .unwrap();
    outbox.pool.close().await;
-   let reopened = Outbox::open_with_migrator(&database.path, &migrator)
+   let reopened = Outbox::open_with_migrator(&database.path, &migrator, "")
       .await
       .unwrap();
    let counts: (i64, i64) = sqlx::query_as(
@@ -63,7 +121,7 @@ async fn reopening_skips_applied_migrations_and_ignores_checksum_file() {
 async fn table_rebuild_preserves_referencing_rows_and_runtime_foreign_keys() {
    let database = TestDatabase::new();
    let original = database.migrator(&[("1_initial.sql", INITIAL)]).await;
-   let outbox = Outbox::open_with_migrator(&database.path, &original)
+   let outbox = Outbox::open_with_migrator(&database.path, &original, "")
       .await
       .unwrap();
    sqlx::raw_sql(
@@ -76,7 +134,7 @@ async fn table_rebuild_preserves_referencing_rows_and_runtime_foreign_keys() {
    outbox.pool.close().await;
 
    let upgrade = database.migrator(&[("2_rebuild.sql", REBUILD)]).await;
-   let reopened = Outbox::open_with_migrator(&database.path, &upgrade)
+   let reopened = Outbox::open_with_migrator(&database.path, &upgrade, "")
       .await
       .unwrap();
    let counts: (i64, i64, i64) = sqlx::query_as(
@@ -109,7 +167,7 @@ async fn failed_batch_rolls_back_schema_and_history_and_releases_the_database() 
          "CREATE TABLE partial (id INTEGER); INVALID SYNTHETIC SQL;",
       )])
       .await;
-   let result = Outbox::open_with_migrator(&database.path, &invalid).await;
+   let result = Outbox::open_with_migrator(&database.path, &invalid, "").await;
    assert!(matches!(result, Err(OutboxError::Migration(_))));
    let mut connection = database.connection().await;
    let count: i64 =
@@ -119,7 +177,7 @@ async fn failed_batch_rolls_back_schema_and_history_and_releases_the_database() 
          .unwrap();
    assert_eq!(count, 0);
    connection.close().await.unwrap();
-   let outbox = Outbox::open_with_migrator(&database.path, &valid)
+   let outbox = Outbox::open_with_migrator(&database.path, &valid, "")
       .await
       .unwrap();
    outbox.pool.close().await;
@@ -129,16 +187,16 @@ async fn failed_batch_rolls_back_schema_and_history_and_releases_the_database() 
 async fn foreign_key_failure_rolls_back_the_pending_migration() {
    let database = TestDatabase::new();
    let original = database.migrator(&[("1_initial.sql", INITIAL)]).await;
-   let outbox = Outbox::open_with_migrator(&database.path, &original)
+   let outbox = Outbox::open_with_migrator(&database.path, &original, "")
       .await
       .unwrap();
    outbox.pool.close().await;
    let invalid = database
       .migrator(&[("2_orphan.sql", "INSERT INTO test_child VALUES (1, 99);")])
       .await;
-   let result = Outbox::open_with_migrator(&database.path, &invalid).await;
+   let result = Outbox::open_with_migrator(&database.path, &invalid, "").await;
    assert!(matches!(result, Err(OutboxError::ForeignKeyViolation)));
-   let reopened = Outbox::open_with_migrator(&database.path, &original)
+   let reopened = Outbox::open_with_migrator(&database.path, &original, "")
       .await
       .unwrap();
    let counts: (i64, i64) = sqlx::query_as(
@@ -152,49 +210,59 @@ async fn foreign_key_failure_rolls_back_the_pending_migration() {
 }
 
 #[tokio::test]
-async fn populated_database_without_history_is_rejected_without_changes() {
-   let database = TestDatabase::new();
-   let mut connection = database.connection().await;
-   sqlx::raw_sql(INITIAL)
-      .execute(&mut connection)
+async fn populated_database_without_a_schema_record_is_rejected_without_changes() {
+   for has_history in [false, true] {
+      let database = TestDatabase::new();
+      let mut connection = database.connection().await;
+      sqlx::raw_sql(INITIAL)
+         .execute(&mut connection)
+         .await
+         .unwrap();
+      sqlx::query("INSERT INTO test_parent VALUES (1, 'synthetic parent')")
+         .execute(&mut connection)
+         .await
+         .unwrap();
+      if has_history {
+         sqlx::query("CREATE TABLE _sqlx_migrations (version INTEGER PRIMARY KEY)")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+      }
+      connection.close().await.unwrap();
+
+      assert!(matches!(
+         Outbox::open(&database.path).await,
+         Err(OutboxError::UnversionedDatabase)
+      ));
+      let mut connection = database.connection().await;
+      let state: (i64, bool) = sqlx::query_as(
+         "SELECT (SELECT count(*) FROM test_parent), EXISTS (
+             SELECT 1 FROM sqlite_schema WHERE name = '_sqlx_migrations'
+          )",
+      )
+      .fetch_one(&mut connection)
       .await
       .unwrap();
-   sqlx::query("INSERT INTO test_parent VALUES (1, 'synthetic parent')")
-      .execute(&mut connection)
-      .await
-      .unwrap();
-   connection.close().await.unwrap();
-   assert!(matches!(
-      Outbox::open(&database.path).await,
-      Err(OutboxError::UnversionedDatabase)
-   ));
-   let mut connection = database.connection().await;
-   let state: (i64, bool) = sqlx::query_as(
-      "SELECT (SELECT count(*) FROM test_parent), EXISTS (SELECT 1 FROM sqlite_schema WHERE name \
-       = '_sqlx_migrations')",
-   )
-   .fetch_one(&mut connection)
-   .await
-   .unwrap();
-   assert_eq!(state, (1, false));
-   connection.close().await.unwrap();
+      assert_eq!(state, (1, has_history));
+      connection.close().await.unwrap();
+   }
 }
 
 #[tokio::test]
 async fn modified_applied_migration_is_rejected() {
    let database = TestDatabase::new();
    let original = database.migrator(&[("1_initial.sql", INITIAL)]).await;
-   let outbox = Outbox::open_with_migrator(&database.path, &original)
+   let outbox = Outbox::open_with_migrator(&database.path, &original, "")
       .await
       .unwrap();
    outbox.pool.close().await;
    let changed = format!("{INITIAL}\n-- synthetic history edit\n");
    let modified = database.migrator(&[("1_initial.sql", &changed)]).await;
    assert!(matches!(
-      Outbox::open_with_migrator(&database.path, &modified).await,
+      Outbox::open_with_migrator(&database.path, &modified, "").await,
       Err(OutboxError::Migration(MigrateError::VersionMismatch(1)))
    ));
-   let reopened = Outbox::open_with_migrator(&database.path, &original)
+   let reopened = Outbox::open_with_migrator(&database.path, &original, "")
       .await
       .unwrap();
    reopened.pool.close().await;
@@ -204,14 +272,14 @@ async fn modified_applied_migration_is_rejected() {
 async fn missing_applied_migration_is_rejected() {
    let database = TestDatabase::new();
    let original = database.migrator(&[("1_initial.sql", INITIAL)]).await;
-   let outbox = Outbox::open_with_migrator(&database.path, &original)
+   let outbox = Outbox::open_with_migrator(&database.path, &original, "")
       .await
       .unwrap();
    outbox.pool.close().await;
    fs::remove_file(database.directory.join("migrations/1_initial.sql")).unwrap();
    let incomplete = database.migrator(&[("2_rebuild.sql", REBUILD)]).await;
    assert!(matches!(
-      Outbox::open_with_migrator(&database.path, &incomplete).await,
+      Outbox::open_with_migrator(&database.path, &incomplete, "").await,
       Err(OutboxError::Migration(MigrateError::VersionMissing(1)))
    ));
 }
@@ -226,7 +294,7 @@ async fn nontransactional_migration_is_rejected() {
       )])
       .await;
    assert!(matches!(
-      Outbox::open_with_migrator(&database.path, &migrator).await,
+      Outbox::open_with_migrator(&database.path, &migrator, "").await,
       Err(OutboxError::NonTransactionalMigration(1))
    ));
 }

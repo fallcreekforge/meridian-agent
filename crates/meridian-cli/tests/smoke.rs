@@ -225,16 +225,50 @@ fn status_rejects_missing_files_and_malformed_credentials_without_echoing_secret
 }
 
 #[test]
-fn unfinished_runtime_commands_fail_without_panicking() {
+fn agent_reports_unavailable_steam_collection_after_opening_the_database() {
    let directory = SmokeDirectory::with_samples();
-   for command in ["sync", "agent"] {
-      let output = directory
-         .command()
-         .args([command, "--config", "sample/config.json"])
-         .output()
-         .unwrap();
-      assert_failure(&output, "not implemented yet");
-   }
+   directory.set_database_path(Some(Path::new("state/meridian.db")));
+   let output = directory
+      .command()
+      .args(["agent", "--config", "sample/config.json"])
+      .output()
+      .unwrap();
+   assert_failure(&output, "Steam collection is unavailable");
+   assert!(directory.0.join("sample/state/meridian.db").is_file());
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_requires_private_permissions_before_initializing_an_existing_database() {
+   use std::os::unix::fs::PermissionsExt as _;
+
+   let directory = SmokeDirectory::with_samples();
+   let database = directory.0.join("sample/meridian.db");
+   fs::File::create_new(&database).unwrap();
+   fs::set_permissions(&database, fs::Permissions::from_mode(0o644)).unwrap();
+
+   let mut command = directory.command();
+   command.args(["agent", "--config", "sample/config.json"]);
+   let output = command.output().unwrap();
+   assert_failure(
+      &output,
+      "database permissions must deny access to group and others",
+   );
+   assert_eq!(fs::metadata(&database).unwrap().len(), 0);
+
+   fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+   let output = command.output().unwrap();
+   assert_failure(&output, "Steam collection is unavailable");
+   assert!(fs::metadata(&database).unwrap().len() > 0);
+}
+
+#[test]
+fn sync_is_no_longer_a_subcommand() {
+   let directory = SmokeDirectory::new();
+   let output = directory.command().arg("sync").output().unwrap();
+   assert_eq!(output.status.code(), Some(2_i32), "{output:?}");
+   assert!(String::from_utf8_lossy(&output.stderr).contains("unrecognized subcommand 'sync'"));
+   assert!(output.stdout.is_empty());
 }
 
 #[cfg(target_os = "windows")]
@@ -275,8 +309,7 @@ fn linux_config_defaults_use_absolute_xdg_config_home_or_home() {
       }
       let output = command.arg("status").output().unwrap();
       assert_database_path(&output, &config_directory.join("meridian.db"));
-      // Each case must find its own configuration, even after a fallback case
-      // ran.
+      // Remove the fixture so the next case tests its own configuration path.
       fs::remove_file(config_directory.join("config.json")).unwrap();
    }
 }

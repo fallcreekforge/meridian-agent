@@ -96,8 +96,20 @@ def main [migration_script: path] {
         atlas migrate hash --dir $"file://($migrations)"
         expect-pass (nu $script check | complete) "verify an explicitly authored view migration"
 
+        cd (fixture $root "first-supported-release")
+        "CREATE TABLE games (id INTEGER PRIMARY KEY);" | save --force $schema
+        git add .
+        git commit --quiet -m "Develop a schema before the first release"
+        git branch --force main HEAD
+        git fetch --quiet origin main:refs/remotes/origin/main
+        expect-failure (nu $script check | complete) "require a baseline when replay is enabled" "PR migrations do not produce"
+        expect-pass (nu $script generate initial_schema | complete) "generate a baseline from an empty database"
+        expect-pass (nu $script check | complete) "replay the baseline against a base with no migrations"
+
         cd (fixture $root "base-drift")
-        "CREATE TABLE missing_history (id INTEGER);" | save --force $schema
+        "CREATE TABLE games (id INTEGER PRIMARY KEY);" | save --force $schema
+        expect-pass (nu $script generate create_games | complete) "generate a published baseline for the drift fixture"
+        "CREATE TABLE unpublished (id INTEGER PRIMARY KEY);" | save --append $schema
         git add .
         git commit --quiet -m "Synthetic inconsistent main"
         git branch --force main HEAD

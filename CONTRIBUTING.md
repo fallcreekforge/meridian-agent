@@ -1,14 +1,24 @@
 # Contributing
 
-Enter the pinned Nushell environment and run the repository gate:
+Enter the pinned Nushell environment and list the available commands.
 
 ```nu
 nix develop
-just ci
+just --list
 ```
 
-The development shell includes the SQLite CLI (`sqlite3`) for inspecting local databases and
-trying schema changes.
+While editing, run the smallest check that covers your change. Use `just check` to type-check the
+workspace or `cargo test --locked -p meridian-cli` to test a single crate. To try the CLI offline,
+run `just run status --config sample/config.json` from the repository root.
+
+Before marking a change merge-ready, run `just fmt`, `just lint`, and `just test`. Also run
+`just ci` for changes to dependencies, `Cargo.lock`, Nix or build configuration, workflows,
+feature flags, target-specific code, or broad cross-crate contracts, or when requested. Mention
+in the handoff if you skipped the full gate.
+
+For SQLite inspection, schema edits, and migrations, see the
+[store guide](crates/meridian-store/README.md).
+Use the [failure scenarios](FAILURE_SCENARIOS.md) when developing or testing recovery behavior.
 
 Entering the development shell installs Git hooks through git-hooks.nix. Hook definitions and
 tool versions come from `flake.nix` and `flake.lock`; `.pre-commit-config.yaml` is generated
@@ -33,8 +43,7 @@ the alignment through its layout configuration. Run `just sql-lint` to check fil
 strings is outside this check. Atlas-generated migrations are excluded to preserve their
 checksums and immutable history; migration policy and replay have separate checks.
 
-`just ci` runs the repository gate defined by the flake. Keep CI agent, cache, and signing
-credentials out of the repository.
+Keep CI agent, cache, and signing credentials out of the repository.
 
 The workspace's minimum supported Rust version tracks the latest stable release line. Development,
 linting, testing, and package builds use stable Rust pinned by Fenix. Formatting uses the pinned

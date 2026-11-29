@@ -72,16 +72,15 @@ def baseline [revision: string scratch: path] {
             at-revision $revision $file | save ($directory | path join $name)
         }
     }
-    let desired = ($scratch | path join "base-schema.sql")
-    let has_schema = (checked git ls-tree --name-only $revision -- $schema | str trim) != ""
-    if $has_schema { at-revision $revision $schema | save $desired } else { "" | save $desired }
     let database = ($scratch | path join "base.db")
     checked sqlite3 $database "PRAGMA user_version = 0;" | ignore
     let names = (sql-files $directory)
     if not ($names | is-empty) {
+        let desired = ($scratch | path join "base-schema.sql")
+        at-revision $revision $schema | save $desired
         checked atlas migrate apply --dir (file-url $directory) --url (database-url $database) | ignore
+        assert-schema $database $desired "Base migrations do not match the base schema.sql."
     }
-    assert-schema $database $desired "Base migrations do not match the base schema.sql."
     {directory: $directory, database: $database, names: $names}
 }
 
