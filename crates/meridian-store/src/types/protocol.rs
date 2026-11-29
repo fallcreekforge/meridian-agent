@@ -30,7 +30,7 @@ pub struct GameV1 {
    pub name:             String,
 }
 
-/// The complete payload permitted by public sync protocol version 1.
+/// An outbound envelope for public sync protocol version 1.
 ///
 /// Changes to this type can expand the customer-to-cloud trust boundary and
 /// require security review. Platform authentication material is deliberately

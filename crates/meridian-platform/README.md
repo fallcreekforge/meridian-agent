@@ -17,9 +17,10 @@ collection and ingestion and ends each database phase before awaiting network I/
 ingestion operations and transaction setup belong in `meridian-store`.
 
 `MeridianSender` implements the `Sender` contract for delivery to Meridian Cloud. It receives
-an outbox dispatch handle and a Meridian client at construction. The caller supplies the
-Meridian Cloud credential through `SenderContext` for each flush. Implementation status is
-documented in [Architecture: Current state](../../ARCHITECTURE.md#current-state).
+a dispatch handle and a Meridian client at construction. The caller supplies the Meridian Cloud
+credential and on-demand write transactions through `SenderContext` for each flush. End each
+write transaction before awaiting a network request. Implementation status is documented in
+[Architecture: Current state](../../ARCHITECTURE.md#current-state).
 The upstream API reference, Valve's response examples, and synthetic edge cases are in
 [`steam/README.md`](src/steam/README.md).
 

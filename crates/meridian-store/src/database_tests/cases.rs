@@ -15,8 +15,8 @@ use crate::{
    Outbox,
    OutboxError,
    Platform,
+   SteamIngest,
    StudioId,
-   enqueue_in_transaction,
 };
 
 #[tokio::test]
@@ -110,7 +110,8 @@ async fn rollback_after_a_constraint_failure_leaves_no_partial_rows() {
          .execute(&mut *transaction)
          .await
          .unwrap();
-      enqueue_in_transaction(&mut transaction, batch_id, Vec::new())
+      SteamIngest
+         .enqueue_message(&mut transaction, batch_id)
          .await
          .unwrap();
       batches

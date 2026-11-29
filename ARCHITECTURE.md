@@ -78,8 +78,8 @@ that are still running at the deadline.
 `ProducerContext` carries credentials and lets the producer check out a connection for ad-hoc
 SQL or begin a write transaction from the engine's outbox. The engine passes the context at
 the start of each poll. `SteamSource` owns an injected `SteamClient`, `SteamIngest`, and
-`BatchProcessHandler`. Batch operations, ad-hoc SQL, and enqueue can share the caller's
-transaction. Closing requires an open status and a missing end time.
+`BatchProcessHandler`. Batch operations, ad-hoc SQL, and `SteamIngest::enqueue_message` can share
+the caller's transaction. Closing requires an open status and a missing end time.
 `SteamClient` is a marker contract.
 `SteamSource::poll` returns the typed unavailable error. Writes for collected data and dispatch
 database operations remain planned.
@@ -101,22 +101,28 @@ SyncEngine
   │                  └──► notify sender on completion
   └──► one sender task
          └──► Sender::flush(SenderContext) on startup, notification, or retry
+                     └──► on demand: Outbox::begin_write
 ```
 
 `MeridianSender` is the customer-side `Sender` adapter for Meridian Cloud. It owns an injected
-`Dispatch` handle backed by the shared outbox and a `MeridianClient` marker. `SenderContext`
-carries the Meridian Cloud credential for a flush. `MeridianSender::flush` returns a
+`Dispatch` handle and a `MeridianClient` marker. The engine supplies `SenderContext` for each
+flush, with the Meridian Cloud credential and on-demand write transactions from the shared
+outbox. `Dispatch` is independent of the pool. `MeridianSender::flush` returns a
 dispatch-unavailable error.
 The CLI supplies a placeholder implementation of the client marker.
 The local store binds a database to one studio and agent through `Outbox::register_agent`.
-`Outbox::enqueue` copies those IDs into the V1 envelope and stores a new message UUID
-with the pending outbox row. `enqueue_in_transaction` writes within a transaction supplied by
-the caller. Cloud enrollment and runtime ingestion calls to enqueue remain planned.
+`SteamIngest::enqueue_message` queries the Steam games represented in the batch's sales rows
+and projects their IDs and names into the V1 envelope. It includes the registered studio and
+agent IDs and a new message UUID, then inserts the pending outbox row in the caller's
+transaction. Cloud enrollment and runtime ingestion calls to enqueue remain planned.
+The V1 envelope carries game metadata. The financial payload contract remains open.
 
 ```text
-SenderContext (Meridian Cloud credential) ──► MeridianSender::flush
-                                               ├── owns Dispatch handle for the shared outbox
-                                               └── owns MeridianClient marker
+SenderContext ──► MeridianSender::flush
+   ├──► Meridian Cloud credential
+   └──► Outbox::begin_write on demand
+
+MeridianSender ──► Dispatch handle + MeridianClient marker
 ```
 
 The database opener treats its argument as an existing filesystem path, preserving filename
@@ -125,9 +131,9 @@ Before creating the pool, `Outbox::open` applies embedded SQL migrations on a de
 then inserts missing lookup rows from `seeds.sql`. The seed script preserves existing lookup IDs.
 Pending migrations, seed rows, and SQLx history commit together after a foreign-key integrity check.
 Populated databases without SQLx migration history are rejected.
-The outbox provides a dispatch handle backed by the pool and exposes connection checkout and
-write transactions. Batch operations borrow a transaction from the caller. The Steam ingestion
-handle is independent of the pool.
+The outbox exposes connection checkout and write transactions to the runtime. Batch operations
+borrow a transaction from the caller. The Steam ingestion and dispatch handles are independent
+of the pool.
 
 ```text
 existing filesystem Path ──► dedicated migration connection (foreign keys disabled)
@@ -143,12 +149,10 @@ embedded seeds.sql ─────────► insert missing lookup rows
                                          ▼
                               Outbox pool (foreign keys enabled)
                                ├──► Outbox::register_agent → mer_agent_registration
-                               ├──► Outbox::enqueue → registration IDs + message UUID in payload
-                               ├──► Outbox::dispatch_handler → Dispatch for the shared outbox
                                ├──► Outbox::connection → pooled SQLite connection
                                └──► Outbox::begin_write → caller-owned transaction
-                                                           used by batch operations,
-                                                           ad-hoc SQL, and enqueue
+                                                           used by batch operations, ad-hoc SQL,
+                                                           and SteamIngest::enqueue_message
 ```
 
 Development migration generation and PR checks use an isolated database:
@@ -223,10 +227,10 @@ contracts. The engine uses the outbox directly and provides database access on d
 producer context. Platform adapters use concrete ingestion handles for their collected data and a
 shared batch lifecycle handler. A database phase uses one checkout, and related writes share a
 transaction. Adapters release the connection before making network calls. The store owns the SQL
-for ingestion, batch lifecycle, and dispatch operations. Dispatch selects pending messages
-across platforms with SQL on the shared outbox and owns the local claim and acknowledgement
-transactions. Related batch writes join the transaction that changes delivery state. The cloud
-request runs between those transactions.
+for ingestion, batch lifecycle, and dispatch operations. The sender opens separate transactions
+through `SenderContext` to claim pending messages across platforms and to acknowledge deliveries
+or record retries. `Dispatch` and related batch operations borrow the caller's transaction.
+The sender releases the database connection before making the cloud request.
 Within the workspace, `meridian-store::types` declares the shared identifiers, supported-platform
 values, and versioned envelope types, and the crate root re-exports them for platform and local
 crates. The shared re-exported surface is `StudioId`, `AgentId`, `MessageId`,

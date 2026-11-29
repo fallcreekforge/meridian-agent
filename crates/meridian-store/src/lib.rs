@@ -22,7 +22,6 @@ use thiserror::Error;
 mod batches;
 pub mod dispatch;
 pub mod ingest;
-mod messages;
 mod migrations;
 mod registration;
 pub mod types;
@@ -35,7 +34,6 @@ pub use batches::{
 };
 pub use dispatch::Dispatch;
 pub use ingest::steam::Ingestion as SteamIngest;
-pub use messages::enqueue_in_transaction;
 pub use registration::AgentRegistration;
 pub use sqlx::SqliteConnection;
 pub use types::{
@@ -82,26 +80,6 @@ impl Outbox {
       Ok(())
    }
 
-   /// Persists a pending sync envelope for a batch using the registered IDs.
-   /// Returns the message ID stored in the envelope for delivery retries.
-   pub async fn enqueue(
-      &self,
-      source_batch_process_id: i64,
-      games: Vec<GameV1>,
-   ) -> Result<MessageId, OutboxError> {
-      let mut transaction = self.begin_write().await?;
-      let message_id =
-         enqueue_in_transaction(&mut transaction, source_batch_process_id, games).await?;
-      transaction.commit().await?;
-      Ok(message_id)
-   }
-
-   /// Creates a dispatch handle backed by the shared outbox pool.
-   #[must_use]
-   pub fn dispatch_handler(&self) -> Dispatch {
-      Dispatch::new(self.pool.clone())
-   }
-
    /// Checks out a connection for ad-hoc SQL.
    ///
    /// Dropping the connection returns it to the pool.
@@ -114,6 +92,26 @@ impl Outbox {
    /// Commit or roll back after the related database operations finish.
    pub async fn begin_write(&self) -> Result<SqliteTransaction<'_>, OutboxError> {
       Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
+   }
+
+   /// Persists a serialized protocol envelope in the caller's transaction.
+   pub(crate) async fn insert_pending_message(
+      transaction: &mut SqliteTransaction<'_>,
+      source_batch_process_id: i64,
+      payload: &str,
+   ) -> Result<(), sqlx::Error> {
+      sqlx::query(
+         "INSERT INTO mer_outbox_message (source_batch_process_id, payload, delivery_state_id)
+          VALUES (?1, ?2, (
+             SELECT delivery_state_id FROM mer_delivery_state
+             WHERE name = 'pending' ORDER BY delivery_state_id LIMIT 1
+          ))",
+      )
+      .bind(source_batch_process_id)
+      .bind(payload)
+      .execute(&mut **transaction)
+      .await?;
+      Ok(())
    }
 
    async fn open_with_migrator(
@@ -137,6 +135,8 @@ pub enum OutboxError {
    RegistrationConflict,
    #[error("Register this database to a studio and agent before queueing messages.")]
    AgentNotRegistered,
+   #[error("Application {0} is missing the platform game ID or name required for sync.")]
+   MissingGameMetadata(i64),
    #[error("The database contains an invalid registered agent ID.")]
    InvalidRegisteredAgentId(#[source] uuid::Error),
    #[error("Could not encode the sync envelope.")]

@@ -11,14 +11,20 @@ and implementation status.
 
 Platform adapters receive concrete ingestion handles for their collected data, with a shared
 `BatchProcessHandler` for batch lifecycle operations. `Outbox::begin_write` starts a write
-transaction that can be passed to the batch handler and `enqueue_in_transaction` and used for
-ad-hoc SQL. The caller commits or rolls back the transaction as a unit. SQLite operations and
-atomic source-data, checkpoint, and outbox updates belong in this crate.
+transaction for batch operations, ad-hoc SQL, and `SteamIngest::enqueue_message`. The caller
+commits or rolls back the transaction as a unit. SQLite operations and atomic source-data,
+checkpoint, and outbox updates belong in this crate.
 
 `Outbox::register_agent` binds a database to the studio and agent IDs supplied by enrollment.
 Repeating the same binding succeeds. A different studio or agent uses a fresh database.
-`Outbox::enqueue` persists those IDs and a new message UUID in the V1 envelope for each
-queued message. Delivery attempts reuse the stored envelope.
+`SteamIngest::enqueue_message` builds the V1 payload from the Steam games in the batch's sales
+rows, then stores the envelope with the registered IDs and a new message UUID. Delivery
+attempts reuse the stored envelope.
+
+Concrete store implementations keep domain-specific reads, writes, and row projections in
+their `queries.rs` module alongside `mod.rs`. The ingestion handle uses those projections
+to build the versioned envelope. Shared persistence operations own their SQL, including
+the insert that stores a serialized envelope as a pending message.
 
 Develop the schema declaratively. Released clients apply bundled migrations in version order.
 Post-release migrations are forward-only and non-destructive.

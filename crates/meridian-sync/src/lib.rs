@@ -182,9 +182,8 @@ async fn run_sender(
    mut stopping: watch::Receiver<bool>,
 ) {
    while !*stopping.borrow() {
-      let context = SenderContext {
-         meridian_cloud_key: resources.credential_store.get(CredentialKey::MeridianCloud),
-      };
+      let key = resources.credential_store.get(CredentialKey::MeridianCloud);
+      let context = SenderContext::new(key, &resources.outbox);
       let result = sender.flush(context).await;
       if result.is_err() {
          tracing::warn!("Outbox flush failed");
@@ -261,6 +260,7 @@ mod tests {
       Arc,
       CredentialStore,
       Outbox,
+      OutboxError,
       Producer,
       ProducerContext,
       ProducerError,
@@ -322,7 +322,13 @@ mod tests {
 
    #[async_trait]
    impl Sender for TestSender {
-      async fn flush(&self, _context: SenderContext<'_>) -> Result<(), SenderError> {
+      async fn flush(&self, context: SenderContext<'_>) -> Result<(), SenderError> {
+         context
+            .begin_write()
+            .await?
+            .rollback()
+            .await
+            .map_err(OutboxError::from)?;
          self.flushes.send(()).unwrap();
          if self.fail_once.swap(false, Ordering::Relaxed) {
             return Err(SenderError::DispatchUnavailable);

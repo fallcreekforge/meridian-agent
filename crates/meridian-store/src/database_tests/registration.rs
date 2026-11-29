@@ -9,6 +9,7 @@ use crate::{
    OutboxError,
    Platform,
    PlatformGameId,
+   SteamIngest,
    StudioId,
    SyncEnvelopeV1,
 };
@@ -84,19 +85,48 @@ async fn enqueue_persists_the_registered_identity_and_message_id() {
       .await
       .unwrap();
    transaction.commit().await.unwrap();
+   let mut transaction = outbox.begin_write().await.unwrap();
    assert!(matches!(
-      outbox.enqueue(batch_id, Vec::new()).await,
+      SteamIngest
+         .enqueue_message(&mut transaction, batch_id)
+         .await,
       Err(OutboxError::AgentNotRegistered)
    ));
+   transaction.rollback().await.unwrap();
 
    let registration = sample_registration();
    outbox.register_agent(&registration).await.unwrap();
    let games = vec![GameV1 {
       platform:         Platform::Steam,
-      platform_game_id: PlatformGameId::new("synthetic_game"),
+      platform_game_id: PlatformGameId::new("42"),
       name:             String::from("Synthetic game"),
    }];
-   let message_id = outbox.enqueue(batch_id, games.clone()).await.unwrap();
+   let mut transaction = outbox.begin_write().await.unwrap();
+   let other_batch_id = BatchProcessHandler
+      .open_batch_process(&mut transaction, Platform::Steam, "ingestion")
+      .await
+      .unwrap();
+   sqlx::query(
+      "INSERT INTO mer_application (application_id, steam_app_id, steam_app_name)
+       VALUES (1, 42, 'Synthetic game'), (2, 43, 'Game from a different batch')",
+   )
+   .execute(&mut *transaction)
+   .await
+   .unwrap();
+   sqlx::query(
+      "INSERT INTO steam_detailed_sales_result (application_id, batch_process_id, date)
+       VALUES (1, ?1, '2026-11-01'), (1, ?1, '2026-11-02'), (2, ?2, '2026-11-01')",
+   )
+   .bind(batch_id)
+   .bind(other_batch_id)
+   .execute(&mut *transaction)
+   .await
+   .unwrap();
+   let message_id = SteamIngest
+      .enqueue_message(&mut transaction, batch_id)
+      .await
+      .unwrap();
+   transaction.commit().await.unwrap();
    outbox.pool.close().await;
 
    let reopened = Outbox::open(&database.path).await.unwrap();

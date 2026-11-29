@@ -20,6 +20,7 @@ use clap::{
 };
 use meridian_credential_store::FileCredentialStore;
 use meridian_platform::{
+   Dispatch,
    MeridianClient,
    MeridianSender,
    create_sources,
@@ -147,7 +148,7 @@ async fn run_agent(
       .map_err(|error| format!("Could not create sources: {error}"))?;
    let sender = MeridianSender::builder()
       .client(Box::new(UnavailableMeridianClient))
-      .dispatch(outbox.dispatch_handler())
+      .dispatch(Dispatch)
       .build();
    let engine = SyncEngine::builder()
       .credential_store(Arc::new(credential_store))
