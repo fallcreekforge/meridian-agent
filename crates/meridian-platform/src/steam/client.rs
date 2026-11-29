@@ -1,6 +1,7 @@
 use reqwest::Client;
 
-use super::SteamClient;
+/// Identifies clients that can be injected into a Steam platform source.
+pub trait SteamClient: Send + Sync {}
 
 pub struct SteamWebApiClient {
    pub http_client: Client,
