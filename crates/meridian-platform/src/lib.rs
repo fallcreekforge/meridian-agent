@@ -1,20 +1,10 @@
 //! Platform-neutral data collection inside the customer environment.
 
 use async_trait::async_trait;
-use meridian_credential_store::{
-   CredentialStore,
-   SecretString,
-};
-pub use meridian_store::{
-   BatchProcessError,
-   BatchProcessHandler,
-   Dispatch,
-   Platform,
-   PlatformGame,
-   PlatformGameId,
-   SteamIngest,
-};
+use meridian_credential_store::CredentialStore;
+pub use meridian_store::Platform;
 use meridian_store::{
+   BatchProcessError,
    Outbox,
    OutboxError,
    PooledSqliteConnection,
@@ -25,16 +15,12 @@ use thiserror::Error;
 pub mod meridian_cloud;
 pub mod steam;
 
-pub use meridian_cloud::{
-   MeridianClient,
-   MeridianSender,
+pub use sender::{
+   Sender,
+   SenderContext,
+   SenderError,
 };
-pub use steam::{
-   SteamClient,
-   SteamError,
-   adapter::SteamSource,
-   web_api::SteamWebApiClient,
-};
+use steam::SteamError;
 
 /// Constructs producers for the platform selection.
 ///
@@ -42,7 +28,6 @@ pub use steam::{
 /// platform.
 pub fn create_sources(
    platforms: impl IntoIterator<Item = Platform>,
-   _outbox: &Outbox,
 ) -> Result<Vec<Box<dyn Producer>>, ProducerError> {
    match platforms.into_iter().next() {
       Some(Platform::Steam) => Err(SteamError::CollectionUnavailable.into()),
@@ -96,40 +81,51 @@ pub trait Producer: Send + Sync {
    async fn poll(&self, context: ProducerContext<'_>) -> Result<(), ProducerError>;
 }
 
-/// Resources supplied to one outbound delivery operation.
-pub struct SenderContext<'a> {
-   pub meridian_cloud_key: &'a SecretString,
-   outbox:                 &'a Outbox,
-}
+mod sender {
+   use async_trait::async_trait;
+   use meridian_credential_store::SecretString;
+   use meridian_store::{
+      Outbox,
+      OutboxError,
+      SqliteTransaction,
+   };
+   use thiserror::Error;
 
-impl<'a> SenderContext<'a> {
-   /// Supplies the Meridian Cloud credential and shared outbox for a flush.
-   #[must_use]
-   pub fn new(meridian_cloud_key: &'a SecretString, outbox: &'a Outbox) -> Self {
-      Self {
-         meridian_cloud_key,
-         outbox,
+   /// Resources supplied to one outbound delivery operation.
+   pub struct SenderContext<'a> {
+      pub meridian_cloud_key: &'a SecretString,
+      outbox:                 &'a Outbox,
+   }
+
+   impl<'a> SenderContext<'a> {
+      /// Supplies the Meridian Cloud credential and shared outbox for a flush.
+      #[must_use]
+      pub fn new(meridian_cloud_key: &'a SecretString, outbox: &'a Outbox) -> Self {
+         Self {
+            meridian_cloud_key,
+            outbox,
+         }
+      }
+
+      /// Starts a write transaction for related dispatch and batch operations.
+      /// Commit or roll back before making a network call.
+      pub async fn begin_write(&self) -> Result<SqliteTransaction<'_>, OutboxError> {
+         self.outbox.begin_write().await
       }
    }
 
-   /// Starts a write transaction for related dispatch and batch operations.
-   /// Commit or roll back before making a network call.
-   pub async fn begin_write(&self) -> Result<SqliteTransaction<'_>, OutboxError> {
-      self.outbox.begin_write().await
+   #[derive(Debug, Error)]
+   pub enum SenderError {
+      #[error("Outbox dispatch is unavailable.")]
+      DispatchUnavailable,
+      #[error(transparent)]
+      Outbox(#[from] OutboxError),
    }
-}
 
-#[derive(Debug, Error)]
-pub enum SenderError {
-   #[error("Outbox dispatch is unavailable.")]
-   DispatchUnavailable,
-   #[error(transparent)]
-   Outbox(#[from] OutboxError),
-}
-
-/// Delivers messages from the local outbox to Meridian Cloud.
-#[async_trait]
-pub trait Sender: Send + Sync {
-   /// Drains ready outbox messages and acknowledges successful deliveries.
-   async fn flush(&self, context: SenderContext<'_>) -> Result<(), SenderError>;
+   /// Delivers messages from the local outbox to Meridian Cloud.
+   #[async_trait]
+   pub trait Sender: Send + Sync {
+      /// Drains ready outbox messages and acknowledges successful deliveries.
+      async fn flush(&self, context: SenderContext<'_>) -> Result<(), SenderError>;
+   }
 }

@@ -1,14 +1,24 @@
 //! Steam integration types for the customer environment.
 
+#![expect(
+   clippy::module_name_repetitions,
+   reason = "The Steam prefix distinguishes these types when imported directly."
+)]
+
 use thiserror::Error;
 
-pub mod adapter;
-pub mod web_api;
+mod adapter;
+mod web_api;
 
-#[expect(
-   clippy::module_name_repetitions,
-   reason = "Preserve the Steam-prefixed name re-exported at the crate root."
-)]
+pub use adapter::{
+   SteamSource,
+   SteamSourceBuilder,
+};
+pub use web_api::{
+   SteamWebApiClient,
+   SteamWebApiClientBuilder,
+};
+
 #[derive(Debug, Error)]
 pub enum SteamError {
    #[error("Steam collection is unavailable.")]
@@ -20,8 +30,4 @@ pub enum SteamError {
 }
 
 /// Identifies clients that can be injected into a Steam platform source.
-#[expect(
-   clippy::module_name_repetitions,
-   reason = "Preserve the Steam-prefixed name re-exported at the crate root."
-)]
 pub trait SteamClient: Send + Sync {}

@@ -1,1 +1,1 @@
-pub mod steam;
+pub(super) mod steam;

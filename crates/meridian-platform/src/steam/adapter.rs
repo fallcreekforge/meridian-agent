@@ -1,16 +1,18 @@
 use async_trait::async_trait;
+use meridian_store::{
+   BatchProcessHandler,
+   Platform,
+   SteamIngest,
+};
 
 use super::{
    SteamClient,
    SteamError,
 };
 use crate::{
-   BatchProcessHandler,
-   Platform,
    Producer,
    ProducerContext,
    ProducerError,
-   SteamIngest,
 };
 
 /// A Steam platform source with an injected client and store handles.

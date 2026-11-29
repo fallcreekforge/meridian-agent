@@ -1,6 +1,15 @@
 //! SQLx-backed persistence and shared contracts for Meridian Agent.
 
-use std::path::Path;
+#[cfg(unix)]
+use std::os::unix::fs::{
+   OpenOptionsExt as _,
+   PermissionsExt as _,
+};
+use std::{
+   fs,
+   io,
+   path::Path,
+};
 
 use sqlx::{
    Sqlite,
@@ -19,8 +28,8 @@ use sqlx::{
 use thiserror::Error;
 
 mod batches;
-pub mod dispatch;
-pub mod ingest;
+mod dispatch;
+mod ingest;
 mod migrations;
 mod registration;
 pub mod types;
@@ -34,7 +43,6 @@ pub use batches::{
 pub use dispatch::Dispatch;
 pub use ingest::steam::Ingestion as SteamIngest;
 pub use registration::AgentRegistration;
-pub use sqlx::SqliteConnection;
 pub use types::{
    AgentId,
    GameV1,
@@ -70,6 +78,15 @@ impl Outbox {
          )) => Err(OutboxError::IncompatibleDevelopmentSchema),
          result => result,
       }
+   }
+
+   /// Creates the database file if needed and opens the outbox.
+   ///
+   /// On Unix, the database file must deny access to group and others.
+   pub async fn open_or_create(path: impl AsRef<Path>) -> Result<Self, OutboxError> {
+      let path = path.as_ref();
+      prepare_database(path).map_err(OutboxError::PrepareDatabase)?;
+      Self::open(path).await
    }
 
    /// Loads the enrollment identity bound to the database, if any.
@@ -135,8 +152,31 @@ impl Outbox {
    }
 }
 
+fn prepare_database(path: &Path) -> io::Result<()> {
+   if let Some(parent) = path.parent() {
+      fs::create_dir_all(parent)?;
+   }
+   let mut options = fs::File::options();
+   options.write(true).create(true).truncate(false);
+   #[cfg(unix)]
+   {
+      let database = options.mode(0o600).open(path)?;
+      if database.metadata()?.permissions().mode() & 0o077 != 0 {
+         return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "database permissions must deny access to group and others (use chmod 600)",
+         ));
+      }
+   }
+   #[cfg(not(unix))]
+   options.open(path)?;
+   Ok(())
+}
+
 #[derive(Debug, Error)]
 pub enum OutboxError {
+   #[error("Database file preparation failed: {0}")]
+   PrepareDatabase(#[source] io::Error),
    #[error("This database is bound to a different studio or agent. Use a fresh database.")]
    RegistrationConflict,
    #[error("Register this database to a studio and agent before queueing messages.")]
