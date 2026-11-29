@@ -26,11 +26,10 @@ their `queries.rs` module alongside `mod.rs`. The ingestion handle uses those pr
 to build the versioned envelope. Shared persistence operations own their SQL, including
 the insert that stores a serialized envelope as a pending message.
 
-Develop the schema declaratively. Released clients apply bundled migrations in version order.
-Post-release migrations are forward-only and non-destructive.
+## Schema development
 
-Edit [`schema.sql`](schema.sql) as the declarative development schema. Versioned SQL migrations
-and their checksum file belong in [`migrations/`](migrations/).
+Edit [`schema.sql`](schema.sql) as the declarative schema. Before the first supported database
+release, leave [`migrations/`](migrations/) empty and use disposable development databases.
 
 Run `just db-schema-check` to load the declarative schema into an in-memory SQLite database with
 foreign keys enabled and reject SQL errors or foreign-key violations. An optional schema file
@@ -56,29 +55,28 @@ transaction; it refuses to overwrite an existing database. `db-diff` prints the 
 `schema.sql`. `db-apply` previews changes and asks for confirmation before applying them. Both use
 an in-memory scratch database to evaluate the schema.
 These helpers operate on a development database and do not generate versioned migration files.
-They do not maintain SQLx migration history. Use these databases for schema experimentation;
-use a separate, existing empty SQLite file to exercise runtime migration startup.
+Use a separate, existing empty SQLite file to exercise runtime initialization.
 
-`Outbox::open` applies embedded schema migrations and runs [`seeds.sql`](seeds.sql) before
-opening its connection pool. Put required lookup rows in the seed script. It runs after
-pending migrations, inserts missing rows by stable name, and preserves existing IDs.
+`Outbox::open` initializes an empty database from `schema.sql` and records its checksum in
+`_sqlx_migrations`. It also runs [`seeds.sql`](seeds.sql), which inserts missing lookup rows by
+stable name and preserves existing IDs. The schema, checksum, and seeds commit in one
+transaction after a foreign-key integrity check. The runtime pool enforces foreign keys.
+Use a fresh database path when a build rejects an incompatible or unrecognized schema.
 
-The migrator creates `_sqlx_migrations` automatically and records applied versions and SQL
-checksums. Ordinary SQLx connections do not create that table. Keep it out of `schema.sql`.
-The adjacent checksum file used by development tooling is ignored by SQLx.
+Run `just db-schema-bootstrap-check` to validate the declarative schema and check that the
+migrations directory contains only its Git placeholder. The PR workflow runs the same check
+when the Actions repository variable `DATABASE_MIGRATION_REPLAY` is unset or `false`.
 
-Startup rejects a populated database without SQLx migration history rather than inferring which
-migrations have run. It also rejects missing or modified applied migrations. Pending migrations,
-seeds, and migration history commit in one transaction. A dedicated migration connection disables
-foreign-key enforcement for table rebuilds, checks referential integrity before committing, and
-closes before the runtime pool enables enforcement. Migration or seed errors roll back the pending
-work. Scripts that opt out of transactions are rejected. Back up runtime databases before upgrades
-so you can recover the prior state after an upgrade commits.
+## Supported database releases
 
-Automatic reversal of committed migrations is unsupported. Recovery work is tracked in
-[Architecture: Current state](../../ARCHITECTURE.md#current-state).
+For the first supported release, run `just db-migration initial_schema` to generate a baseline
+and checksum in `migrations/` from an empty database. Verify it with `just db-migrations-check`,
+bundle that baseline in the release build, and set the Actions repository variable
+`DATABASE_MIGRATION_REPLAY` to `true`. The PR workflow then verifies replay against the PR base
+commit. Released clients apply bundled migrations in version order. Subsequent migrations are
+forward-only and non-destructive.
 
-After editing the schema, generate the PR's migration:
+Use these commands to generate and check a migration after the baseline lands on main.
 
 ```nu
 just db-migration create_games
@@ -90,7 +88,6 @@ branch with main before generating a migration. The generator reconstructs main'
 history in an isolated SQLite database, verifies it against main's schema, and generates one SQL
 migration to the working tree's schema. It applies that migration to the isolated database and
 verifies the result before writing the migration and checksum file. It never uses `.local/meridian.db`.
-An absent schema and migration history on main define an empty bootstrap baseline.
 
 A PR may add at most one SQL migration. Existing merged migrations cannot be edited, deleted, or
 reordered. The checksum file is excluded from the SQL file count. Code-only changes require no
@@ -99,19 +96,18 @@ Preserve hand-written SQL before removing an unmerged migration and regenerating
 Views and triggers require explicit migration SQL; their stored definitions must match
 `schema.sql` exactly. The replay check compares these definitions directly in SQLite.
 
-The PR workflow checks this policy and schema replay against the PR's base commit. Require the
-`Migration policy and replay` status check in repository branch protection to block merges on
-failure. Run `just db-migrations-check <base-revision>` to check a specific base locally.
+Run `just db-migrations-check <base-revision>` to verify migration policy and replay against a
+specific base locally.
 
 Repository-wide end-to-end tests and synthetic fixture scripts belong in the top-level
 [`tests/`](../../tests/README.md) directory.
 
 Database tests in [`src/database_tests/`](src/database_tests/mod.rs) exercise the `Outbox`
-connection pool with isolated temporary files. They run bundled migrations and add synthetic
+connection pool with isolated temporary files. They initialize the schema and add synthetic
 tables from [`tests/fixtures/database.sql`](tests/fixtures/database.sql), then verify literal file
 paths, committed data after reopening, foreign-key enforcement, rollback, and open failures.
-Separate migration fixtures verify history creation, replay, checksum validation, unversioned
-database rejection, atomic failure, and preservation of referencing rows during table rebuilds.
+Separate fixtures verify schema checksum validation, rejection of incompatible databases,
+atomic failure, and preservation of referencing rows during migration table rebuilds.
 These tests cover connection, migration, and transaction behavior. Domain ingestion and dispatch
 tests belong alongside their database operations.
 

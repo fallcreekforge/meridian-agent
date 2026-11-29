@@ -8,6 +8,10 @@ studio infrastructure, collecting and normalizing platform data, persisting loca
 state, and delivering an explicit, auditable payload to Meridian Cloud. Its `agent` command is the
 background runtime entry point; other commands support setup, operation, and development.
 
+Before the first supported release, the local database schema and sync protocol may change
+between builds. Use disposable databases for development and testing. Database upgrade
+compatibility starts with the first supported release.
+
 ## Development
 
 The pinned Fenix environment opens Nushell and provides the project tools:

@@ -1,15 +1,31 @@
-use std::path::Path;
+use std::{
+   path::Path,
+   sync::LazyLock,
+};
 
 use sqlx::{
    Connection as _,
+   SqlSafeStr as _,
    SqliteConnection,
-   migrate::Migrator,
+   migrate::{
+      Migration,
+      MigrationType,
+      Migrator,
+   },
    sqlite::SqliteConnectOptions,
 };
 
 use crate::OutboxError;
 
-pub(crate) static BUNDLED: Migrator = sqlx::migrate!("./migrations");
+pub(crate) static BOOTSTRAP: LazyLock<Migrator> = LazyLock::new(|| {
+   Migrator::with_migrations(vec![Migration::new(
+      0,
+      "development schema".into(),
+      MigrationType::Simple,
+      include_str!("../../schema.sql").into_sql_str(),
+      false,
+   )])
+});
 pub(crate) const SEEDS: &str = include_str!("../../seeds.sql");
 
 pub(crate) async fn apply(
@@ -42,17 +58,22 @@ async fn apply_transaction(
    seeds: &'static str,
 ) -> Result<(), OutboxError> {
    let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
-   let unversioned: bool = sqlx::query_scalar(
+   let (has_schema, has_history): (bool, bool) = sqlx::query_as(
       "SELECT EXISTS (
           SELECT 1 FROM sqlite_schema
           WHERE name NOT GLOB 'sqlite_*' AND name <> '_sqlx_migrations'
-      ) AND NOT EXISTS (
+      ), EXISTS (
           SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_sqlx_migrations'
       )",
    )
    .fetch_one(&mut *transaction)
    .await?;
-   if unversioned {
+   if has_schema
+      && (!has_history
+         || !sqlx::query_scalar::<_, bool>("SELECT EXISTS (SELECT 1 FROM _sqlx_migrations)")
+            .fetch_one(&mut *transaction)
+            .await?)
+   {
       transaction.rollback().await?;
       return Err(OutboxError::UnversionedDatabase);
    }

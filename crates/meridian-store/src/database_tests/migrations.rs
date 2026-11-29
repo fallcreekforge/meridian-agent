@@ -10,149 +10,67 @@ use super::support::TestDatabase;
 use crate::{
    Outbox,
    OutboxError,
-   migrations::BUNDLED,
 };
 
 const INITIAL: &str = include_str!("../../tests/fixtures/database.sql");
 const REBUILD: &str = include_str!("../../tests/fixtures/rebuild.sql");
-const INITIAL_SCHEMA: (&str, &str) = (
-   "20261111224827_initial_schema.sql",
-   include_str!("../../migrations/20261111224827_initial_schema.sql"),
-);
 
 #[tokio::test]
-async fn bundled_startup_initializes_history_and_lookup_rows() {
+async fn bootstrap_records_one_schema_and_seeds_lookup_rows() {
    let database = TestDatabase::new();
-   let outbox = Outbox::open(&database.path).await.unwrap();
-   let versions: Vec<i64> =
-      sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
-         .fetch_all(&outbox.pool)
-         .await
-         .unwrap();
-   let expected: Vec<i64> = BUNDLED
-      .iter()
-      .filter(|migration| !migration.migration_type.is_down_migration())
-      .map(|migration| migration.version)
-      .collect();
-   assert_eq!(versions, expected);
-   let seeds: (bool, bool, bool) = sqlx::query_as(
-      "SELECT EXISTS (SELECT 1 FROM mer_platform WHERE name = 'steam'),
-              EXISTS (SELECT 1 FROM mer_batch_process_status WHERE name = 'open'),
-              EXISTS (SELECT 1 FROM mer_batch_process_status WHERE name = 'closed')",
-   )
-   .fetch_one(&outbox.pool)
-   .await
-   .unwrap();
-   assert_eq!(seeds, (true, true, true));
-   outbox.pool.close().await;
-}
-
-#[tokio::test]
-async fn upgrading_inserts_missing_seeds_and_preserves_batch_data() {
-   let database = TestDatabase::new();
-   let initial = database.migrator(&[INITIAL_SCHEMA]).await;
-   let previous = Outbox::open_with_migrator(&database.path, &initial, "")
-      .await
-      .unwrap();
-   sqlx::raw_sql(
-      "INSERT INTO mer_platform (platform_id, name) VALUES (17, 'steam');
-       INSERT INTO mer_batch_process_status (batch_process_status_id, name) VALUES (41, 'open');
-       INSERT INTO mer_batch_process_type (batch_process_type_id, name)
-       VALUES (13, 'synthetic collection');
-       INSERT INTO mer_batch_process
-          (batch_process_id, process_start, batch_process_type_id,
-           batch_process_status_id, platform_id)
-       VALUES (1, CURRENT_TIMESTAMP, 13, 41, 17);
-       INSERT INTO steam_partner_highwatermark (value, batch_process_id) VALUES ('12345', 1);
-       INSERT INTO mer_application (application_id, steam_app_id) VALUES (7, 42);
-       INSERT INTO steam_detailed_sales_result
-          (application_id, batch_process_id, date, net_sales_usd)
-       VALUES (7, '1', '2026-11-01', '12.3456');",
-   )
-   .execute(&previous.pool)
-   .await
-   .unwrap();
-   previous.pool.close().await;
-
    for _ in 0..2_usize {
-      let reopened = Outbox::open(&database.path).await.unwrap();
-      let ids: (i64, i64, i64) = sqlx::query_as(
-         "SELECT p.platform_id, s.batch_process_status_id, t.batch_process_type_id
-          FROM mer_batch_process AS b
-          JOIN mer_platform AS p USING (platform_id)
-          JOIN mer_batch_process_status AS s USING (batch_process_status_id)
-          JOIN mer_batch_process_type AS t USING (batch_process_type_id)
-          WHERE b.batch_process_id = 1 AND p.name = 'steam' AND s.name = 'open'",
+      let outbox = Outbox::open(&database.path).await.unwrap();
+      let versions: Vec<i64> =
+         sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&outbox.pool)
+            .await
+            .unwrap();
+      assert_eq!(versions, [0]);
+      let seeds: (bool, bool, bool) = sqlx::query_as(
+         "SELECT EXISTS (SELECT 1 FROM mer_platform WHERE name = 'steam'),
+                 EXISTS (SELECT 1 FROM mer_batch_process_status WHERE name = 'open'),
+                 EXISTS (SELECT 1 FROM mer_batch_process_status WHERE name = 'closed')",
       )
-      .fetch_one(&reopened.pool)
+      .fetch_one(&outbox.pool)
       .await
       .unwrap();
-      assert_eq!(ids, (17, 41, 13));
-      let (batch_id, watermark, date, amount): (i64, String, String, String) = sqlx::query_as(
-         "SELECT r.batch_process_id, w.value, r.date, r.net_sales_usd
-          FROM steam_detailed_sales_result AS r
-          JOIN steam_partner_highwatermark AS w USING (batch_process_id)
-          WHERE r.application_id = 7",
-      )
-      .fetch_one(&reopened.pool)
-      .await
-      .unwrap();
-      assert_eq!(batch_id, 1);
-      assert_eq!(watermark, "12345");
-      assert_eq!(date, "2026-11-01");
-      assert_eq!(amount, "12.3456");
-      let counts: (i64, i64, i64) = sqlx::query_as(
-         "SELECT (SELECT count(*) FROM mer_platform WHERE name = 'steam'),
-                 (SELECT count(*) FROM mer_batch_process_status WHERE name = 'open'),
-                 (SELECT count(*) FROM mer_batch_process_status WHERE name = 'closed')",
-      )
-      .fetch_one(&reopened.pool)
-      .await
-      .unwrap();
-      assert_eq!(counts, (1, 1, 1));
-      reopened.pool.close().await;
+      assert_eq!(seeds, (true, true, true));
+      outbox.pool.close().await;
    }
 }
 
 #[tokio::test]
-async fn duplicate_checkpoints_roll_back_the_upgrade() {
-   let database = TestDatabase::new();
-   let initial = database.migrator(&[INITIAL_SCHEMA]).await;
-   let previous = Outbox::open_with_migrator(&database.path, &initial, "")
-      .await
-      .unwrap();
-   sqlx::raw_sql(
-      "INSERT INTO mer_platform VALUES (17, 'steam');
-       INSERT INTO mer_batch_process_type VALUES (13, 'synthetic collection');
-       INSERT INTO mer_batch_process_status VALUES (41, 'open');
-       INSERT INTO mer_batch_process
-          (batch_process_id, process_start, batch_process_type_id,
-           batch_process_status_id, platform_id)
-       VALUES (1, CURRENT_TIMESTAMP, 13, 41, 17);
-       INSERT INTO steam_partner_highwatermark (value, batch_process_id)
-       VALUES ('12345', 1), ('12346', 1);",
-   )
-   .execute(&previous.pool)
-   .await
-   .unwrap();
-   previous.pool.close().await;
+async fn bootstrap_rejects_incompatible_databases_without_changes() {
+   for name in ["0_development_schema.sql", "1_legacy_migration.sql"] {
+      let database = TestDatabase::new();
+      let original = database.migrator(&[(name, INITIAL)]).await;
+      let outbox = Outbox::open_with_migrator(&database.path, &original, "")
+         .await
+         .unwrap();
+      sqlx::query("INSERT INTO test_parent VALUES (1, 'synthetic parent')")
+         .execute(&outbox.pool)
+         .await
+         .unwrap();
+      outbox.pool.close().await;
 
-   assert!(matches!(
-      Outbox::open(&database.path).await,
-      Err(OutboxError::Migration(MigrateError::ExecuteMigration(error, _)))
-         if error.as_database_error().is_some_and(DatabaseError::is_unique_violation)
-   ));
-   let reopened = Outbox::open_with_migrator(&database.path, &initial, "")
+      assert!(matches!(
+         Outbox::open(&database.path).await,
+         Err(OutboxError::IncompatibleDevelopmentSchema)
+      ));
+      let reopened = Outbox::open_with_migrator(&database.path, &original, "")
+         .await
+         .unwrap();
+      let state: (String, bool, i64) = sqlx::query_as(
+         "SELECT (SELECT name FROM test_parent WHERE id = 1),
+                 EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'mer_platform'),
+                 (SELECT count(*) FROM _sqlx_migrations)",
+      )
+      .fetch_one(&reopened.pool)
       .await
       .unwrap();
-   let checkpoints: Vec<String> = sqlx::query_scalar(
-      "SELECT value FROM steam_partner_highwatermark WHERE batch_process_id = 1 ORDER BY value",
-   )
-   .fetch_all(&reopened.pool)
-   .await
-   .unwrap();
-   assert_eq!(checkpoints, ["12345", "12346"]);
-   reopened.pool.close().await;
+      assert_eq!(state, (String::from("synthetic parent"), false, 1));
+      reopened.pool.close().await;
+   }
 }
 
 #[tokio::test]
@@ -292,32 +210,42 @@ async fn foreign_key_failure_rolls_back_the_pending_migration() {
 }
 
 #[tokio::test]
-async fn populated_database_without_history_is_rejected_without_changes() {
-   let database = TestDatabase::new();
-   let mut connection = database.connection().await;
-   sqlx::raw_sql(INITIAL)
-      .execute(&mut connection)
+async fn populated_database_without_a_schema_record_is_rejected_without_changes() {
+   for has_history in [false, true] {
+      let database = TestDatabase::new();
+      let mut connection = database.connection().await;
+      sqlx::raw_sql(INITIAL)
+         .execute(&mut connection)
+         .await
+         .unwrap();
+      sqlx::query("INSERT INTO test_parent VALUES (1, 'synthetic parent')")
+         .execute(&mut connection)
+         .await
+         .unwrap();
+      if has_history {
+         sqlx::query("CREATE TABLE _sqlx_migrations (version INTEGER PRIMARY KEY)")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+      }
+      connection.close().await.unwrap();
+
+      assert!(matches!(
+         Outbox::open(&database.path).await,
+         Err(OutboxError::UnversionedDatabase)
+      ));
+      let mut connection = database.connection().await;
+      let state: (i64, bool) = sqlx::query_as(
+         "SELECT (SELECT count(*) FROM test_parent), EXISTS (
+             SELECT 1 FROM sqlite_schema WHERE name = '_sqlx_migrations'
+          )",
+      )
+      .fetch_one(&mut connection)
       .await
       .unwrap();
-   sqlx::query("INSERT INTO test_parent VALUES (1, 'synthetic parent')")
-      .execute(&mut connection)
-      .await
-      .unwrap();
-   connection.close().await.unwrap();
-   assert!(matches!(
-      Outbox::open(&database.path).await,
-      Err(OutboxError::UnversionedDatabase)
-   ));
-   let mut connection = database.connection().await;
-   let state: (i64, bool) = sqlx::query_as(
-      "SELECT (SELECT count(*) FROM test_parent), EXISTS (SELECT 1 FROM sqlite_schema WHERE name \
-       = '_sqlx_migrations')",
-   )
-   .fetch_one(&mut connection)
-   .await
-   .unwrap();
-   assert_eq!(state, (1, false));
-   connection.close().await.unwrap();
+      assert_eq!(state, (1, has_history));
+      connection.close().await.unwrap();
+   }
 }
 
 #[tokio::test]

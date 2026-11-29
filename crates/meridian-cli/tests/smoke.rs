@@ -239,7 +239,7 @@ fn agent_reports_unavailable_steam_collection_after_opening_the_database() {
 
 #[cfg(unix)]
 #[test]
-fn agent_requires_private_permissions_before_migrating_an_existing_database() {
+fn agent_requires_private_permissions_before_initializing_an_existing_database() {
    use std::os::unix::fs::PermissionsExt as _;
 
    let directory = SmokeDirectory::with_samples();

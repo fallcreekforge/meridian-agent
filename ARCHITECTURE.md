@@ -127,24 +127,25 @@ MeridianSender ──► Dispatch handle + MeridianClient marker
 
 The database opener treats its argument as an existing filesystem path, preserving filename
 characters rather than interpreting them as URL syntax. Pooled connections enforce foreign keys.
-Before creating the pool, `Outbox::open` applies embedded SQL migrations on a dedicated connection,
-then inserts missing lookup rows from `seeds.sql`. The seed script preserves existing lookup IDs.
-Pending migrations, seed rows, and SQLx history commit together after a foreign-key integrity check.
-Populated databases without SQLx migration history are rejected.
+Before creating the pool, `Outbox::open` initializes an empty file from the embedded `schema.sql`
+and `seeds.sql`. The schema, its SQLx checksum, and seed rows commit in one transaction after a
+foreign-key integrity check. Reopening requires a matching schema record. The seed script inserts
+missing lookup rows and preserves existing IDs. An incompatible database is left intact and
+the operator is directed to use a fresh path.
 The outbox exposes connection checkout and write transactions to the runtime. Batch operations
 borrow a transaction from the caller. The Steam ingestion and dispatch handles are independent
 of the pool.
 
 ```text
-existing filesystem Path ──► dedicated migration connection (foreign keys disabled)
+existing filesystem Path ──► dedicated schema initialization connection
                                          │
-embedded migrations ──────► transaction: apply SQL + record SQLx history
+embedded schema.sql ──────► transaction: initialize empty database or verify recorded checksum
                                          │
 embedded seeds.sql ─────────► insert missing lookup rows
                                          │
                               check foreign keys and commit
                                          │
-                              close migration connection
+                              close initialization connection
                                          │
                                          ▼
                               Outbox pool (foreign keys enabled)
@@ -155,22 +156,10 @@ embedded seeds.sql ─────────► insert missing lookup rows
                                                            and SteamIngest::enqueue_message
 ```
 
-Development migration generation and PR checks use an isolated database:
-
-```text
-origin/main migration history ──► isolated SQLite baseline
-                                         │
-branch schema.sql ──► generate SQL delta ──┤
-                                         ▼
-                              replay delta and compare schema
-                                         │
-                                         ▼
-                         migrations/<version>_<name>.sql + checksum
-```
-
-PR checks compare against the PR base commit, permit at most one new SQL migration, preserve
-merged migration files, and verify that replay produces the declared schema. The developer's
-database is independent of migration generation and verification.
+Before the first supported database release, the PR check loads the declarative schema into an
+isolated SQLite database and requires the migrations directory to be empty. The repository
+variable `DATABASE_MIGRATION_REPLAY` selects migration replay when set to `true`. Synthetic
+fixtures exercise baseline generation and replay independently of the application's schema.
 
 Shared types live in `meridian-store::types` and are re-exported from the crate root. This is a
 temporary dependency-layer placement; extraction to an independently versioned public
@@ -269,6 +258,6 @@ credentials have no representation in the store's outbox or in that protocol.
 Delivery retries reuse the message UUID stored in the envelope. Meridian Cloud binds the agent
 UUID to the authenticated studio and scopes message deduplication to that studio.
 
-Schema changes use a declarative development workflow. Release artifacts apply bundled migrations
-in version order. Post-release migrations are forward-only and
-non-destructive so upgrading cannot invalidate existing local state.
+Schema changes use a declarative development workflow. The first supported release establishes
+the migration baseline. Release artifacts apply bundled migrations in version order. Migrations
+after the baseline are forward-only and non-destructive so upgrading preserves local state.

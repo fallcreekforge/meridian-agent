@@ -77,6 +77,10 @@ db-diff $database_path=".local/meridian.db":
 db-apply $database_path=".local/meridian.db":
    atlas schema apply --url $"sqlite://file:($env.database_path | path expand | url encode)" --to file://crates/meridian-store/schema.sql --dev-url "sqlite://dev?mode=memory"
 
+# Validate the declarative schema before the first supported database release.
+db-schema-bootstrap-check: db-schema-check
+   let files = (glob crates/meridian-store/migrations/* | where {|path| ($path | path basename) != ".gitkeep" }); if ($files | is-not-empty) { error make {msg: "Keep the migrations directory empty until the first supported database release."} }
+
 # Generate a migration from refreshed origin/main, independently of local database drift.
 db-migration $name:
    nu scripts/database-migrations.nu generate $env.name

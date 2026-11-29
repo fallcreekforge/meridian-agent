@@ -60,10 +60,18 @@ pub struct Outbox {
 }
 
 impl Outbox {
-   /// Opens an existing SQLite database, applies pending bundled migrations,
-   /// and seeds required lookup rows.
+   /// Opens an existing SQLite file and initializes its schema if it is empty.
+   ///
+   /// Populated databases must match the development schema bundled with this
+   /// build.
    pub async fn open(path: impl AsRef<Path>) -> Result<Self, OutboxError> {
-      Self::open_with_migrator(path.as_ref(), &migrations::BUNDLED, migrations::SEEDS).await
+      match Self::open_with_migrator(path.as_ref(), &migrations::BOOTSTRAP, migrations::SEEDS).await
+      {
+         Err(OutboxError::Migration(
+            MigrateError::VersionMissing(_) | MigrateError::VersionMismatch(_),
+         )) => Err(OutboxError::IncompatibleDevelopmentSchema),
+         result => result,
+      }
    }
 
    /// Loads the enrollment identity bound to the database, if any.
@@ -145,11 +153,10 @@ pub enum OutboxError {
    Sqlx(#[from] sqlx::Error),
    #[error(transparent)]
    Migration(#[from] MigrateError),
-   #[error(
-      "Database has schema without SQLx migration history; use an empty database or restore a \
-       versioned backup."
-   )]
+   #[error("The database has no recorded schema. Use a fresh database path.")]
    UnversionedDatabase,
+   #[error("The database schema differs from this build. Use a fresh database path.")]
+   IncompatibleDevelopmentSchema,
    #[error("Migration would leave foreign-key violations; the migration batch was rolled back.")]
    ForeignKeyViolation,
    #[error("Migration {0} disables transactions; SQLite startup migrations must be transactional.")]
