@@ -7,9 +7,9 @@ Adapters consume the foundation types owned by `meridian-store`, keep credential
 studio-controlled infrastructure, and isolate concrete API behavior in platform-specific
 submodules.
 
-Pass selected platforms and an open outbox to `create_sources` to build one producer per
-platform in order of first appearance. `SteamSource` receives a typed client, a concrete
-`SteamIngest` handle, and a shared `BatchProcessHandler`.
+Pass selected platforms and an open outbox to `create_sources`. It returns a typed error
+for a selection whose collection is unavailable. `SteamSource` receives a typed client,
+a concrete `SteamIngest` handle, and a shared `BatchProcessHandler`.
 Local orchestration supplies a `ProducerContext` to each `Producer::poll`. The context provides
 credentials and a borrowed SQLite connection when the producer requests ad-hoc SQL access.
 The adapter coordinates collection and ingestion. Reusable ingestion operations and their

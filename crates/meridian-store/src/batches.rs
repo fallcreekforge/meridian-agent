@@ -111,7 +111,10 @@ pub(crate) async fn close_in_transaction(
    let result = sqlx::query(
       "UPDATE mer_batch_process
        SET process_end = CURRENT_TIMESTAMP, batch_process_status_id = ?1
-       WHERE batch_process_id = ?2 AND process_start IS NOT NULL AND process_end IS NULL",
+       WHERE batch_process_id = ?2 AND process_start IS NOT NULL AND process_end IS NULL
+         AND batch_process_status_id IN (
+            SELECT batch_process_status_id FROM mer_batch_process_status WHERE name = 'open'
+         )",
    )
    .bind(status_id)
    .bind(batch_process_id)

@@ -31,8 +31,13 @@ use tokio::{
       watch,
    },
    task::JoinSet,
-   time::sleep,
+   time::{
+      sleep,
+      timeout,
+   },
 };
+
+const WORKER_FAILURE_GRACE: Duration = Duration::from_secs(1);
 
 /// Runs producer polling and outbound delivery with customer-controlled
 /// credentials and database access.
@@ -77,8 +82,9 @@ impl SyncEngine {
    /// Runs the producers and sender until shutdown or an unexpected worker
    /// exit.
    ///
-   /// Once shutdown is requested, workers finish their in-flight operations
-   /// before the engine returns.
+   /// During requested shutdown, workers finish their in-flight operations.
+   /// After an unexpected exit, remaining workers get a bounded grace period
+   /// before cancellation.
    pub async fn run_until(self, shutdown: impl Future<Output = ()>) -> Result<(), SyncEngineError> {
       if self.poll_interval.is_zero() || self.retry_delay.is_zero() {
          return Err(SyncEngineError::InvalidInterval);
@@ -108,16 +114,22 @@ impl SyncEngine {
 
       let mut failed = tokio::select! {
          () = shutdown => false,
-         result = tasks.join_next() => result.is_some_and(|result| result.is_err()),
+         _ = tasks.join_next() => true,
       };
       stop.send_replace(true);
-      while let Some(result) = tasks.join_next().await {
-         failed |= result.is_err();
+      while !failed {
+         let Some(result) = tasks.join_next().await else {
+            return Ok(());
+         };
+         failed = result.is_err();
       }
-      if failed {
-         return Err(SyncEngineError::WorkerFailed);
-      }
-      Ok(())
+
+      let _ = timeout(WORKER_FAILURE_GRACE, async {
+         while tasks.join_next().await.is_some() {}
+      })
+      .await;
+      tasks.abort_all();
+      Err(SyncEngineError::WorkerFailed)
    }
 }
 
@@ -210,6 +222,7 @@ mod tests {
    use std::{
       env,
       fs,
+      future::pending,
       path::PathBuf,
       process,
       sync::atomic::{
@@ -235,6 +248,7 @@ mod tests {
    };
    use tokio::{
       sync::{
+         Notify,
          mpsc,
          oneshot,
          watch,
@@ -250,6 +264,8 @@ mod tests {
       ProducerContext,
       ProducerError,
       SyncEngine,
+      SyncEngineError,
+      WORKER_FAILURE_GRACE,
    };
 
    struct TestCredentials(SecretString);
@@ -306,6 +322,41 @@ mod tests {
       }
    }
 
+   struct PanickingProducer {
+      sender_started: Arc<Notify>,
+   }
+
+   #[async_trait]
+   impl Producer for PanickingProducer {
+      fn platform(&self) -> Platform {
+         Platform::Steam
+      }
+
+      async fn poll(&self, _context: ProducerContext<'_>) -> Result<(), ProducerError> {
+         self.sender_started.notified().await;
+         panic!("synthetic producer failure");
+      }
+   }
+
+   struct StalledSender {
+      started: Arc<Notify>,
+      dropped: Arc<Notify>,
+   }
+
+   #[async_trait]
+   impl Sender for StalledSender {
+      async fn flush(&self, _context: SenderContext<'_>) -> Result<(), SenderError> {
+         self.started.notify_one();
+         pending().await
+      }
+   }
+
+   impl Drop for StalledSender {
+      fn drop(&mut self) {
+         self.dropped.notify_one();
+      }
+   }
+
    async fn test_outbox() -> (PathBuf, Outbox) {
       static NEXT_DATABASE: AtomicUsize = AtomicUsize::new(0);
       let path = env::temp_dir().join(format!(
@@ -319,18 +370,44 @@ mod tests {
    }
 
    #[tokio::test]
-   async fn source_factory_creates_one_producer_per_selected_platform() {
+   async fn source_factory_rejects_unavailable_steam_collection() {
       let (path, outbox) = test_outbox().await;
       assert!(create_sources([], &outbox).unwrap().is_empty());
-
-      let sources = create_sources([Platform::Steam, Platform::Steam], &outbox).unwrap();
-      assert_eq!(sources.len(), 1);
-      assert_eq!(sources[0].platform(), Platform::Steam);
-      assert!(sources[0].requires_ad_hoc_connection());
-
-      drop(sources);
+      assert!(matches!(
+         create_sources([Platform::Steam], &outbox),
+         Err(ProducerError::Steam(SteamError::CollectionUnavailable))
+      ));
       drop(outbox);
       let _ = fs::remove_file(path);
+   }
+
+   #[tokio::test]
+   async fn worker_failure_cancels_a_stalled_sibling() {
+      let (path, outbox) = test_outbox().await;
+      let sender_started = Arc::new(Notify::new());
+      let sender_dropped = Arc::new(Notify::new());
+      let engine = SyncEngine::builder()
+         .credential_store(Arc::new(TestCredentials(SecretString::from("SYNTHETIC"))))
+         .outbox(outbox)
+         .producers(vec![Box::new(PanickingProducer {
+            sender_started: Arc::clone(&sender_started),
+         })])
+         .sender(Box::new(StalledSender {
+            started: sender_started,
+            dropped: Arc::clone(&sender_dropped),
+         }))
+         .build();
+
+      let result = timeout(WORKER_FAILURE_GRACE + Duration::from_secs(5), async {
+         assert!(matches!(
+            engine.run().await,
+            Err(SyncEngineError::WorkerFailed)
+         ));
+         sender_dropped.notified().await;
+      })
+      .await;
+      let _ = fs::remove_file(path);
+      result.expect("the stalled sender must be cancelled after the worker failure");
    }
 
    #[tokio::test]

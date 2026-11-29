@@ -11,6 +11,8 @@ pub mod web_api;
 )]
 #[derive(Debug, Error)]
 pub enum SteamError {
+   #[error("Steam collection is unavailable.")]
+   CollectionUnavailable,
    #[error("Could not initialize the Steam HTTP client.")]
    ClientInitialization(#[source] reqwest::Error),
    #[error("Unrecognized game listed in configuration file")]

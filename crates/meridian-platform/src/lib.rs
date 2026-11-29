@@ -1,7 +1,5 @@
 //! Platform-neutral data collection inside the customer environment.
 
-use std::collections::HashSet;
-
 use async_trait::async_trait;
 use meridian_credential_store::{
    CredentialStore,
@@ -35,40 +33,18 @@ pub use steam::{
    web_api::SteamWebApiClient,
 };
 
-/// Constructs one producer per selected platform, in order of first
-/// appearance.
+/// Constructs producers for the platform selection.
 ///
-/// Each producer receives its platform client and store handles from the
-/// supplied outbox.
+/// Returns a typed error when collection is unavailable for a selected
+/// platform.
 pub fn create_sources(
    platforms: impl IntoIterator<Item = Platform>,
-   outbox: &Outbox,
+   _outbox: &Outbox,
 ) -> Result<Vec<Box<dyn Producer>>, ProducerError> {
-   let mut seen = HashSet::new();
-   let mut sources: Vec<Box<dyn Producer>> = Vec::new();
-   for platform in platforms {
-      if !seen.insert(platform) {
-         continue;
-      }
-
-      match platform {
-         Platform::Steam => {
-            let http_client = reqwest::Client::builder()
-               .build()
-               .map_err(SteamError::ClientInitialization)?;
-            let client = SteamWebApiClient::builder()
-               .http_client(http_client)
-               .build();
-            let source = SteamSource::builder()
-               .client(Box::new(client))
-               .ingest(outbox.steam_ingestion_handler())
-               .batch_processes(outbox.batch_process_handler())
-               .build();
-            sources.push(Box::new(source));
-         },
-      }
+   match platforms.into_iter().next() {
+      Some(Platform::Steam) => Err(SteamError::CollectionUnavailable.into()),
+      None => Ok(Vec::new()),
    }
-   Ok(sources)
 }
 
 #[derive(Debug, Error)]

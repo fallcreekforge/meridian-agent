@@ -206,6 +206,44 @@ async fn failed_open_rolls_back_batch_and_process_type() {
 }
 
 #[tokio::test]
+async fn closing_a_failed_batch_preserves_its_status_and_end_time() {
+   let database = TestDatabase::new();
+   let outbox = database.open().await;
+   let failed_id: i64 = sqlx::query_scalar(
+      "INSERT INTO mer_batch_process_status (name) VALUES ('failed')
+       RETURNING batch_process_status_id",
+   )
+   .fetch_one(&outbox.pool)
+   .await
+   .unwrap();
+   let batch_id: i64 = sqlx::query_scalar(
+      "INSERT INTO mer_batch_process (process_start, batch_process_status_id)
+       VALUES (CURRENT_TIMESTAMP, ?1) RETURNING batch_process_id",
+   )
+   .bind(failed_id)
+   .fetch_one(&outbox.pool)
+   .await
+   .unwrap();
+
+   let batches = outbox.batch_process_handler();
+   assert!(matches!(
+      batches.close_batch_process(batch_id).await,
+      Err(BatchProcessError::BatchNotOpen(id)) if id == batch_id
+   ));
+
+   let state: (i64, Option<String>) = sqlx::query_as(
+      "SELECT batch_process_status_id, process_end
+       FROM mer_batch_process WHERE batch_process_id = ?1",
+   )
+   .bind(batch_id)
+   .fetch_one(&outbox.pool)
+   .await
+   .unwrap();
+   assert_eq!(state, (failed_id, None));
+   outbox.pool.close().await;
+}
+
+#[tokio::test]
 async fn failed_close_leaves_the_batch_open() {
    let database = TestDatabase::new();
    let outbox = database.open().await;

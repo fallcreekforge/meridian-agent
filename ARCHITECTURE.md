@@ -56,28 +56,32 @@ resolved database path without opening the database, constructing a runtime, or 
 CLI runtime wiring, name-to-ID resolution, and collection filtering remain planned;
 `sync` and `agent` report that execution is not implemented.
 
-`meridian-platform::create_sources` builds one producer per selected platform from the
-platform selection and an open outbox. Each producer receives its typed platform client and
-store handles.
+`meridian-platform::create_sources` returns a typed unavailable error for a Steam selection.
+An empty platform selection produces an empty list.
 
 `SyncEngine` supervises a recurring task for each producer and one sender task. Producer tasks
 start polling independently and notify the sender after each completed poll. The sender flushes
 on startup, flushes again when notified, and retries delivery errors after a delay. A shutdown
-signal stops recurring work and the engine waits for in-flight calls to finish.
+signal stops recurring work and the engine waits for in-flight calls to finish. After an
+unexpected worker exit, the engine gives the remaining workers one second to finish and cancels
+any that are still running.
 
 `ProducerContext` carries credentials and a connection checked out from the engine's outbox when
 requested by the producer. `SteamSource` requests a connection and owns an injected
 `SteamClient`, a concrete `SteamIngest` handle, and a `BatchProcessHandler`. The batch handler
-commits open and close independently. Store operations can also compose the batch SQL with
-other writes in a single transaction.
+commits open and close independently. Closing requires an open status, a start time, and a
+missing end time. Store operations can also compose the batch SQL with other writes in a
+single transaction.
 `Dispatch` and `SteamClient` are marker contracts.
-`SteamSource::poll` is unimplemented. Writes for collected data and dispatch database operations
-remain planned.
+`SteamSource::poll` returns the typed unavailable error. Writes for collected data and dispatch
+database operations remain planned.
 The Steam API reference describes upstream contracts and collection design requirements;
 the client does not implement those requests or collection behavior.
 
 ```text
-platform selection + Outbox ──► create_sources ──► producers
+platform selection + Outbox ──► create_sources
+                                  ├──► empty producer list (empty selection)
+                                  └──► collection unavailable (Steam)
 
 SyncEngine
   ├──► one task per producer

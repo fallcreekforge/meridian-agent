@@ -1,6 +1,9 @@
 use async_trait::async_trait;
 
-use super::SteamClient;
+use super::{
+   SteamClient,
+   SteamError,
+};
 use crate::{
    BatchProcessHandler,
    Platform,
@@ -48,6 +51,6 @@ impl Producer for SteamSource {
    }
 
    async fn poll(&self, _context: ProducerContext<'_>) -> Result<(), ProducerError> {
-      todo!()
+      Err(SteamError::CollectionUnavailable.into())
    }
 }
