@@ -1,5 +1,4 @@
-//! SQLx-backed SQLite persistence and shared persisted contracts for Meridian
-//! Client.
+//! SQLx-backed persistence and shared contracts for Meridian Agent.
 
 use std::path::Path;
 
@@ -62,8 +61,7 @@ pub struct Outbox {
 impl Outbox {
    /// Opens an existing SQLite file and initializes its schema if it is empty.
    ///
-   /// Populated databases must match the development schema bundled with this
-   /// build.
+   /// Populated databases must have a schema record that matches this build.
    pub async fn open(path: impl AsRef<Path>) -> Result<Self, OutboxError> {
       match Self::open_with_migrator(path.as_ref(), &migrations::BOOTSTRAP, migrations::SEEDS).await
       {

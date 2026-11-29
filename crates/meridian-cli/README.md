@@ -18,11 +18,11 @@ relative paths are resolved against the configuration file's directory. An empty
 Omitting it selects the per-user SQLite default below. If no default is available, set
 `databasePath` explicitly.
 
-`agent` creates the database file and parent directories when needed, initializes an empty
-database from the bundled schema and lookup seeds, and starts the engine. On Unix, the
-database must deny access to group and others. Use `chmod 600` on an existing database before
-starting the agent if its permissions are broader. Ctrl+C requests graceful shutdown. SIGTERM
-also requests graceful shutdown on Unix.
+`agent` creates the database file and parent directories when needed and initializes an empty
+database from the bundled schema and lookup seeds. The engine starts after successful source
+creation. On Unix, the database must deny access to group and others. Use `chmod 600` on an
+existing database before starting the agent if its permissions are broader. Ctrl+C requests
+graceful shutdown. SIGTERM also requests graceful shutdown on Unix.
 
 `status` checks that configuration and credentials can be loaded; it does not check platform
 connectivity or whether an agent is running. It reports the resolved database path without opening

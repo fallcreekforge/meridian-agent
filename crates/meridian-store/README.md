@@ -10,10 +10,14 @@ persistence, platform adapters, and local orchestration. These types live in
 and implementation status.
 
 Platform adapters receive concrete ingestion handles for their collected data, with a shared
-`BatchProcessHandler` for batch lifecycle operations. `Outbox::begin_write` starts a write
-transaction for batch operations, ad-hoc SQL, and `SteamIngest::enqueue_message`. The caller
-commits or rolls back the transaction as a unit. SQLite operations and atomic source-data,
-checkpoint, and outbox updates belong in this crate.
+`BatchProcessHandler` for batch lifecycle operations. The public
+`meridian_store::Outbox::begin_write` method starts a SQLite `BEGIN IMMEDIATE` transaction
+for batch operations, ad-hoc SQL, and `SteamIngest::enqueue_message`. The caller commits or
+rolls back the transaction as a unit. See the [`Outbox` implementation](src/lib.rs).
+
+Platform adapters start write transactions through `ProducerContext::begin_write` or
+`SenderContext::begin_write`. Both methods delegate to `Outbox::begin_write`. SQLite operations
+and atomic source-data, checkpoint, and outbox updates belong in this crate.
 
 `Outbox::register_agent` binds a database to the studio and agent IDs supplied by enrollment.
 Repeating the same binding succeeds. A different studio or agent uses a fresh database.

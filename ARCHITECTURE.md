@@ -60,8 +60,8 @@ The non-secret configuration lists games by name with explicit platforms per gam
 The CLI's `status` command validates configuration and credential loading and reports the
 resolved database path without opening the database, constructing a runtime, or contacting platforms.
 `agent` creates the configured database file if needed and checks its permissions on Unix before
-opening the outbox. It creates producers from the configured platforms and starts `SyncEngine`
-with the loaded credentials and a sender.
+opening the outbox. If source creation succeeds, it starts `SyncEngine` with the loaded
+credentials, producers, and a sender.
 Ctrl+C requests shutdown, as does SIGTERM on Unix. Name-to-ID resolution and collection
 filtering remain planned.
 
@@ -91,17 +91,18 @@ agent ──► credentials + prepare database ──► open Outbox
    ├──► configured platforms + Outbox ──► create_sources
    │                                         ├──► empty producer list (empty selection)
    │                                         └──► collection unavailable (Steam)
-   └──► SyncEngine (producers + MeridianSender)
+   └──► on successful source creation: SyncEngine (producers + MeridianSender)
 
 SyncEngine
   ├──► shutdown signal ──► stop recurring work ──► cancel workers still running at deadline
   ├──► one task per producer
   │      └──► Producer::poll(ProducerContext)
-  │                  ├──► on demand: Outbox::connection or Outbox::begin_write
+  │                  ├──► ProducerContext::connection → Outbox::connection
+  │                  ├──► ProducerContext::begin_write → Outbox::begin_write
   │                  └──► notify sender on completion
   └──► one sender task
          └──► Sender::flush(SenderContext) on startup, notification, or retry
-                     └──► on demand: Outbox::begin_write
+                     └──► SenderContext::begin_write → Outbox::begin_write
 ```
 
 `MeridianSender` is the customer-side `Sender` adapter for Meridian Cloud. It owns an injected
@@ -120,7 +121,7 @@ The V1 envelope carries game metadata. The financial payload contract remains op
 ```text
 SenderContext ──► MeridianSender::flush
    ├──► Meridian Cloud credential
-   └──► Outbox::begin_write on demand
+   └──► SenderContext::begin_write → Outbox::begin_write
 
 MeridianSender ──► Dispatch handle + MeridianClient marker
 ```
