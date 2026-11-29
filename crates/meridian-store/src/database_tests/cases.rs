@@ -1,14 +1,22 @@
-use std::fs;
+use std::{
+   fs,
+   time::Duration,
+};
 
 use sqlx::error::DatabaseError;
+use tokio::time::timeout;
+use uuid::Uuid;
 
 use super::support::TestDatabase;
 use crate::{
+   AgentRegistration,
    BatchProcessError,
+   BatchProcessHandler,
    Outbox,
    OutboxError,
    Platform,
-   batches,
+   StudioId,
+   enqueue_in_transaction,
 };
 
 #[tokio::test]
@@ -79,29 +87,51 @@ async fn pooled_connections_enforce_foreign_keys() {
 async fn rollback_after_a_constraint_failure_leaves_no_partial_rows() {
    let database = TestDatabase::new();
    let outbox = database.open().await;
-   let mut transaction = outbox.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-   let batch_id =
-      batches::open_in_transaction(&mut transaction, Platform::Steam, "synthetic batch")
+   outbox
+      .register_agent(&AgentRegistration {
+         studio_id: StudioId::new("synthetic_studio"),
+         agent_id:  Uuid::from_u128(1).into(),
+      })
+      .await
+      .unwrap();
+   let mut occupied_connections = Vec::new();
+   for _ in 1..outbox.pool.options().get_max_connections() {
+      occupied_connections.push(outbox.connection().await.unwrap());
+   }
+
+   timeout(Duration::from_secs(5), async {
+      let mut transaction = outbox.begin_write().await.unwrap();
+      let batches = BatchProcessHandler;
+      let batch_id = batches
+         .open_batch_process(&mut transaction, Platform::Steam, "ingestion")
          .await
          .unwrap();
-   sqlx::query("INSERT INTO test_parent (id, name) VALUES (1, 'synthetic parent')")
-      .execute(&mut *transaction)
-      .await
-      .unwrap();
-   batches::close_in_transaction(&mut transaction, batch_id)
-      .await
-      .unwrap();
-   sqlx::query("INSERT INTO test_child (id, parent_id) VALUES (1, 99)")
-      .execute(&mut *transaction)
-      .await
-      .expect_err("the second write must fail");
-   transaction.rollback().await.unwrap();
+      sqlx::query("INSERT INTO test_parent (id, name) VALUES (1, 'synthetic parent')")
+         .execute(&mut *transaction)
+         .await
+         .unwrap();
+      enqueue_in_transaction(&mut transaction, batch_id, Vec::new())
+         .await
+         .unwrap();
+      batches
+         .close_batch_process(&mut transaction, batch_id)
+         .await
+         .unwrap();
+      sqlx::query("INSERT INTO test_child (id, parent_id) VALUES (1, 99)")
+         .execute(&mut *transaction)
+         .await
+         .expect_err("the orphan write must fail");
+      transaction.rollback().await.unwrap();
+   })
+   .await
+   .expect("batch, ad-hoc SQL, and enqueue should share one pooled connection");
+   drop(occupied_connections);
 
    let counts: (i64, i64, i64, i64) = sqlx::query_as(
       "SELECT (SELECT count(*) FROM test_parent),
               (SELECT count(*) FROM test_child),
               (SELECT count(*) FROM mer_batch_process),
-              (SELECT count(*) FROM mer_batch_process_type)",
+              (SELECT count(*) FROM mer_outbox_message)",
    )
    .fetch_one(&outbox.pool)
    .await
@@ -121,29 +151,23 @@ async fn opening_an_unavailable_database_returns_a_storage_error() {
 async fn batches_open_and_close_independently() {
    let database = TestDatabase::new();
    let outbox = database.open().await;
-   let batches = outbox.batch_process_handler();
    let (first, second) = tokio::join!(
-      batches.open_batch_process(Platform::Steam, "synthetic collection"),
-      batches.open_batch_process(Platform::Steam, "synthetic collection"),
+      open_batch(&outbox, "ingestion"),
+      open_batch(&outbox, "dispatch"),
    );
-   let first = first.unwrap();
-   let second = second.unwrap();
    assert_ne!(first, second);
    let counts: (i64, i64, i64) = sqlx::query_as(
       "SELECT
           (SELECT COUNT(*) FROM mer_platform WHERE name = 'steam'),
-          (SELECT COUNT(*) FROM mer_batch_process_type WHERE name = 'synthetic collection'),
+          (SELECT COUNT(*) FROM mer_batch_process_type WHERE name IN ('ingestion', 'dispatch')),
           (SELECT COUNT(*) FROM mer_batch_process_status WHERE name = 'open')",
    )
    .fetch_one(&outbox.pool)
    .await
    .unwrap();
-   assert_eq!(counts, (1, 1, 1));
+   assert_eq!(counts, (1, 2, 1));
 
-   let (closed, repeated) = tokio::join!(
-      batches.close_batch_process(first),
-      batches.close_batch_process(first),
-   );
+   let (closed, repeated) = tokio::join!(close_batch(&outbox, first), close_batch(&outbox, first));
    assert!(matches!(
       (closed, repeated),
       (Ok(()), Err(BatchProcessError::BatchNotOpen(id))) | (Err(BatchProcessError::BatchNotOpen(id)), Ok(()))
@@ -166,37 +190,30 @@ async fn batches_open_and_close_independently() {
    assert!(closed.1.is_some());
    assert_eq!(
       (&*closed.2, &*closed.3, &*closed.4),
-      ("closed", "synthetic collection", "steam")
+      ("closed", "ingestion", "steam")
    );
    assert!(open.1.is_none());
    assert_eq!(
       (&*open.2, &*open.3, &*open.4),
-      ("open", "synthetic collection", "steam")
+      ("open", "dispatch", "steam")
    );
    outbox.pool.close().await;
 }
 
 #[tokio::test]
-async fn failed_open_rolls_back_batch_and_process_type() {
+async fn batch_open_rejects_an_unseeded_process_type() {
    let database = TestDatabase::new();
    let outbox = database.open().await;
-   let batches = outbox.batch_process_handler();
-   sqlx::query(
-      "CREATE TRIGGER reject_batch_open BEFORE INSERT ON mer_batch_process
-       BEGIN SELECT RAISE(ABORT, 'synthetic batch open failure'); END",
-   )
-   .execute(&outbox.pool)
-   .await
-   .unwrap();
-
-   let result = batches
-      .open_batch_process(Platform::Steam, "synthetic collection")
+   let mut transaction = outbox.begin_write().await.unwrap();
+   let result = BatchProcessHandler
+      .open_batch_process(&mut transaction, Platform::Steam, "synthetic unseeded type")
       .await;
-   assert!(matches!(result, Err(BatchProcessError::Sqlx(_))));
+   assert!(matches!(result, Err(BatchProcessError::UnknownProcessType)));
+   transaction.rollback().await.unwrap();
    let counts: (i64, i64) = sqlx::query_as(
       "SELECT
           (SELECT COUNT(*) FROM mer_batch_process),
-          (SELECT COUNT(*) FROM mer_batch_process_type)",
+          (SELECT COUNT(*) FROM mer_batch_process_type WHERE name = 'synthetic unseeded type')",
    )
    .fetch_one(&outbox.pool)
    .await
@@ -209,11 +226,7 @@ async fn failed_open_rolls_back_batch_and_process_type() {
 async fn closing_a_failed_batch_preserves_its_status_and_end_time() {
    let database = TestDatabase::new();
    let outbox = database.open().await;
-   let batches = outbox.batch_process_handler();
-   let batch_id = batches
-      .open_batch_process(Platform::Steam, "synthetic collection")
-      .await
-      .unwrap();
+   let batch_id = open_batch(&outbox, "ingestion").await;
    let failed_id: i64 = sqlx::query_scalar(
       "INSERT INTO mer_batch_process_status (name) VALUES ('failed')
        RETURNING batch_process_status_id",
@@ -231,7 +244,7 @@ async fn closing_a_failed_batch_preserves_its_status_and_end_time() {
    .unwrap();
 
    assert!(matches!(
-      batches.close_batch_process(batch_id).await,
+      close_batch(&outbox, batch_id).await,
       Err(BatchProcessError::BatchNotOpen(id)) if id == batch_id
    ));
 
@@ -251,11 +264,7 @@ async fn closing_a_failed_batch_preserves_its_status_and_end_time() {
 async fn failed_close_leaves_the_batch_open() {
    let database = TestDatabase::new();
    let outbox = database.open().await;
-   let batches = outbox.batch_process_handler();
-   let id = batches
-      .open_batch_process(Platform::Steam, "synthetic collection")
-      .await
-      .unwrap();
+   let id = open_batch(&outbox, "ingestion").await;
    sqlx::query(
       "CREATE TRIGGER reject_batch_close BEFORE UPDATE ON mer_batch_process
        BEGIN SELECT RAISE(ABORT, 'synthetic batch close failure'); END",
@@ -265,7 +274,7 @@ async fn failed_close_leaves_the_batch_open() {
    .unwrap();
 
    assert!(matches!(
-      batches.close_batch_process(id).await,
+      close_batch(&outbox, id).await,
       Err(BatchProcessError::Sqlx(_))
    ));
    let state: (Option<String>, String) = sqlx::query_as(
@@ -280,4 +289,27 @@ async fn failed_close_leaves_the_batch_open() {
    .unwrap();
    assert_eq!(state, (None, String::from("open")));
    outbox.pool.close().await;
+}
+
+async fn open_batch(outbox: &Outbox, process_type: &str) -> i64 {
+   let mut transaction = outbox.begin_write().await.unwrap();
+   let id = BatchProcessHandler
+      .open_batch_process(&mut transaction, Platform::Steam, process_type)
+      .await
+      .unwrap();
+   transaction.commit().await.unwrap();
+   id
+}
+
+async fn close_batch(outbox: &Outbox, batch_id: i64) -> Result<(), BatchProcessError> {
+   let mut transaction = outbox.begin_write().await.unwrap();
+   let result = BatchProcessHandler
+      .close_batch_process(&mut transaction, batch_id)
+      .await;
+   if result.is_ok() {
+      transaction.commit().await.unwrap();
+   } else {
+      transaction.rollback().await.unwrap();
+   }
+   result
 }

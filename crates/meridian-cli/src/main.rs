@@ -1,4 +1,8 @@
-#[cfg(unix)] use std::os::unix::fs::OpenOptionsExt as _;
+#[cfg(unix)]
+use std::os::unix::fs::{
+   OpenOptionsExt as _,
+   PermissionsExt as _,
+};
 use std::{
    fs,
    io,
@@ -167,7 +171,16 @@ fn prepare_database(path: &Path) -> io::Result<()> {
    let mut options = fs::File::options();
    options.write(true).create(true).truncate(false);
    #[cfg(unix)]
-   options.mode(0o600);
+   {
+      let database = options.mode(0o600).open(path)?;
+      if database.metadata()?.permissions().mode() & 0o077 != 0 {
+         return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "database permissions must deny access to group and others (use chmod 600)",
+         ));
+      }
+   }
+   #[cfg(not(unix))]
    options.open(path)?;
    Ok(())
 }

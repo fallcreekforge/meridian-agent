@@ -149,18 +149,8 @@ struct EngineResources {
 
 impl EngineResources {
    async fn poll(&self, producer: &dyn Producer) -> Result<(), SyncEngineError> {
-      let mut connection = if producer.requires_ad_hoc_connection() {
-         Some(self.outbox.connection().await?)
-      } else {
-         None
-      };
-      let result = producer
-         .poll(ProducerContext {
-            credential_store:  self.credential_store.as_ref(),
-            ad_hoc_connection: connection.as_deref_mut(),
-         })
-         .await;
-      drop(connection);
+      let context = ProducerContext::new(self.credential_store.as_ref(), &self.outbox);
+      let result = producer.poll(context).await;
       self.outbox_notify.notify_one();
       result?;
       Ok(())
@@ -249,6 +239,7 @@ mod tests {
       SecretString,
    };
    use meridian_platform::{
+      BatchProcessHandler,
       Platform,
       Sender,
       SenderContext,
@@ -301,12 +292,19 @@ mod tests {
          Platform::Steam
       }
 
-      fn requires_ad_hoc_connection(&self) -> bool {
-         self.needs_connection
-      }
-
       async fn poll(&self, context: ProducerContext<'_>) -> Result<(), ProducerError> {
-         assert_eq!(context.ad_hoc_connection.is_some(), self.needs_connection);
+         if self.needs_connection {
+            drop(context.connection().await?);
+            let mut transaction = context.begin_write().await?;
+            let batches = BatchProcessHandler;
+            let batch_id = batches
+               .open_batch_process(&mut transaction, Platform::Steam, "ingestion")
+               .await?;
+            batches
+               .close_batch_process(&mut transaction, batch_id)
+               .await?;
+            transaction.commit().await.unwrap();
+         }
          self.polls.send(self.needs_connection).unwrap();
          let mut release = self.release.clone();
          release.wait_for(|ready| *ready).await.unwrap();

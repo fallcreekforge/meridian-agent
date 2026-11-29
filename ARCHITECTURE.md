@@ -59,8 +59,9 @@ status report ───────────► stdout
 The non-secret configuration lists games by name with explicit platforms per game.
 The CLI's `status` command validates configuration and credential loading and reports the
 resolved database path without opening the database, constructing a runtime, or contacting platforms.
-`agent` creates the configured database file if needed, opens the outbox, and creates producers
-from the configured platforms. It starts `SyncEngine` with the loaded credentials and a sender.
+`agent` creates the configured database file if needed and checks its permissions on Unix before
+opening the outbox. It creates producers from the configured platforms and starts `SyncEngine`
+with the loaded credentials and a sender.
 Ctrl+C requests shutdown, as does SIGTERM on Unix. Name-to-ID resolution and collection
 filtering remain planned.
 
@@ -74,12 +75,11 @@ signal stops recurring work and gives in-flight calls up to five seconds to fini
 unexpected worker exit limits the remaining wait to one second. The engine cancels workers
 that are still running at the deadline.
 
-`ProducerContext` carries credentials and a connection checked out from the engine's outbox when
-requested by the producer. `SteamSource` requests a connection and owns an injected
-`SteamClient`, a concrete `SteamIngest` handle, and a `BatchProcessHandler`. The batch handler
-commits open and close independently. Closing requires an open status, a start time, and a
-missing end time. Store operations can also compose the batch SQL with other writes in a
-single transaction.
+`ProducerContext` carries credentials and lets the producer check out a connection for ad-hoc
+SQL or begin a write transaction from the engine's outbox. The engine passes the context at
+the start of each poll. `SteamSource` owns an injected `SteamClient`, `SteamIngest`, and
+`BatchProcessHandler`. Batch operations, ad-hoc SQL, and enqueue can share the caller's
+transaction. Closing requires an open status and a missing end time.
 `SteamClient` is a marker contract.
 `SteamSource::poll` returns the typed unavailable error. Writes for collected data and dispatch
 database operations remain planned.
@@ -87,7 +87,7 @@ The Steam API reference describes upstream contracts and collection design requi
 the client does not implement those requests or collection behavior.
 
 ```text
-agent ──► credentials + open Outbox
+agent ──► credentials + prepare database ──► open Outbox
    ├──► configured platforms + Outbox ──► create_sources
    │                                         ├──► empty producer list (empty selection)
    │                                         └──► collection unavailable (Steam)
@@ -96,8 +96,8 @@ agent ──► credentials + open Outbox
 SyncEngine
   ├──► shutdown signal ──► stop recurring work ──► cancel workers still running at deadline
   ├──► one task per producer
-  │      ├──► Outbox::connection (when the producer requests ad-hoc SQL)
   │      └──► Producer::poll(ProducerContext)
+  │                  ├──► on demand: Outbox::connection or Outbox::begin_write
   │                  └──► notify sender on completion
   └──► one sender task
          └──► Sender::flush(SenderContext) on startup, notification, or retry
@@ -110,8 +110,8 @@ dispatch-unavailable error.
 The CLI supplies a placeholder implementation of the client marker.
 The local store binds a database to one studio and agent through `Outbox::register_agent`.
 `Outbox::enqueue` copies those IDs into the V1 envelope and stores a new message UUID
-with the pending outbox row. Cloud enrollment and runtime ingestion calls to enqueue
-remain planned.
+with the pending outbox row. `enqueue_in_transaction` writes within a transaction supplied by
+the caller. Cloud enrollment and runtime ingestion calls to enqueue remain planned.
 
 ```text
 SenderContext (Meridian Cloud credential) ──► MeridianSender::flush
@@ -125,8 +125,9 @@ Before creating the pool, `Outbox::open` applies embedded SQL migrations on a de
 then inserts missing lookup rows from `seeds.sql`. The seed script preserves existing lookup IDs.
 Pending migrations, seed rows, and SQLx history commit together after a foreign-key integrity check.
 Populated databases without SQLx migration history are rejected.
-The outbox provides owned batch lifecycle, platform ingestion, and dispatch handles backed by
-the pool and exposes connection checkout for the engine.
+The outbox provides a dispatch handle backed by the pool and exposes connection checkout and
+write transactions. Batch operations borrow a transaction from the caller. The Steam ingestion
+handle is independent of the pool.
 
 ```text
 existing filesystem Path ──► dedicated migration connection (foreign keys disabled)
@@ -143,12 +144,11 @@ embedded seeds.sql ─────────► insert missing lookup rows
                               Outbox pool (foreign keys enabled)
                                ├──► Outbox::register_agent → mer_agent_registration
                                ├──► Outbox::enqueue → registration IDs + message UUID in payload
-                               ├──► Outbox::batch_process_handler → BatchProcessHandler
-                               │                                    ├──► open batch transaction
-                               │                                    └──► close batch transaction
-                               ├──► Outbox::steam_ingestion_handler → SteamIngest
                                ├──► Outbox::dispatch_handler → Dispatch for the shared outbox
-                               └──► Outbox::connection → pooled SQLite connection
+                               ├──► Outbox::connection → pooled SQLite connection
+                               └──► Outbox::begin_write → caller-owned transaction
+                                                           used by batch operations,
+                                                           ad-hoc SQL, and enqueue
 ```
 
 Development migration generation and PR checks use an isolated database:
@@ -219,9 +219,10 @@ The resident `agent` mode is the primary runtime; the other commands support set
 development. Command invocation semantics are not an architectural constraint.
 
 The local core remains platform-neutral and depends on the credential and platform
-contracts. The engine uses the outbox directly and injects a pooled SQLite connection into
-concrete producers such as `SteamSource` for ad-hoc SQL. Platform adapters use concrete ingestion
-handles for their collected data and a shared batch lifecycle handler. The store owns the SQL
+contracts. The engine uses the outbox directly and provides database access on demand through the
+producer context. Platform adapters use concrete ingestion handles for their collected data and a
+shared batch lifecycle handler. A database phase uses one checkout, and related writes share a
+transaction. Adapters release the connection before making network calls. The store owns the SQL
 for ingestion, batch lifecycle, and dispatch operations. Dispatch selects pending messages
 across platforms with SQL on the shared outbox and owns the local claim and acknowledgement
 transactions. Related batch writes join the transaction that changes delivery state. The cloud

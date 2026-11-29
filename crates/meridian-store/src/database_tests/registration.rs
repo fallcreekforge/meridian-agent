@@ -3,6 +3,7 @@ use uuid::Uuid;
 use super::support::TestDatabase;
 use crate::{
    AgentRegistration,
+   BatchProcessHandler,
    GameV1,
    Outbox,
    OutboxError,
@@ -77,11 +78,12 @@ async fn competing_registrations_bind_the_database_once() {
 async fn enqueue_persists_the_registered_identity_and_message_id() {
    let database = TestDatabase::new();
    let outbox = database.open().await;
-   let batch_id = outbox
-      .batch_process_handler()
-      .open_batch_process(Platform::Steam, "synthetic batch")
+   let mut transaction = outbox.begin_write().await.unwrap();
+   let batch_id = BatchProcessHandler
+      .open_batch_process(&mut transaction, Platform::Steam, "ingestion")
       .await
       .unwrap();
+   transaction.commit().await.unwrap();
    assert!(matches!(
       outbox.enqueue(batch_id, Vec::new()).await,
       Err(OutboxError::AgentNotRegistered)

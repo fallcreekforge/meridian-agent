@@ -237,6 +237,31 @@ fn agent_reports_unavailable_steam_collection_after_opening_the_database() {
    assert!(directory.0.join("sample/state/meridian.db").is_file());
 }
 
+#[cfg(unix)]
+#[test]
+fn agent_requires_private_permissions_before_migrating_an_existing_database() {
+   use std::os::unix::fs::PermissionsExt as _;
+
+   let directory = SmokeDirectory::with_samples();
+   let database = directory.0.join("sample/meridian.db");
+   fs::File::create_new(&database).unwrap();
+   fs::set_permissions(&database, fs::Permissions::from_mode(0o644)).unwrap();
+
+   let mut command = directory.command();
+   command.args(["agent", "--config", "sample/config.json"]);
+   let output = command.output().unwrap();
+   assert_failure(
+      &output,
+      "database permissions must deny access to group and others",
+   );
+   assert_eq!(fs::metadata(&database).unwrap().len(), 0);
+
+   fs::set_permissions(&database, fs::Permissions::from_mode(0o600)).unwrap();
+   let output = command.output().unwrap();
+   assert_failure(&output, "Steam collection is unavailable");
+   assert!(fs::metadata(&database).unwrap().len() > 0);
+}
+
 #[test]
 fn sync_is_no_longer_a_subcommand() {
    let directory = SmokeDirectory::new();

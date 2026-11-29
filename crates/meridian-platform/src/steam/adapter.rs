@@ -46,10 +46,6 @@ impl Producer for SteamSource {
       Platform::Steam
    }
 
-   fn requires_ad_hoc_connection(&self) -> bool {
-      true
-   }
-
    async fn poll(&self, _context: ProducerContext<'_>) -> Result<(), ProducerError> {
       Err(SteamError::CollectionUnavailable.into())
    }

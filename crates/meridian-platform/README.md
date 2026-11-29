@@ -11,9 +11,10 @@ Pass selected platforms and an open outbox to `create_sources`. It returns a typ
 for a selection whose collection is unavailable. `SteamSource` receives a typed client,
 a concrete `SteamIngest` handle, and a shared `BatchProcessHandler`.
 Local orchestration supplies a `ProducerContext` to each `Producer::poll`. The context provides
-credentials and a borrowed SQLite connection when the producer requests ad-hoc SQL access.
-The adapter coordinates collection and ingestion. Reusable ingestion operations and their
-transactions belong in `meridian-store`.
+credentials and on-demand SQLite access. Use `connection()` for a standalone ad-hoc phase and
+`begin_write()` to share one transaction across related operations. The adapter coordinates
+collection and ingestion and ends each database phase before awaiting network I/O. Reusable
+ingestion operations and transaction setup belong in `meridian-store`.
 
 `MeridianSender` implements the `Sender` contract for delivery to Meridian Cloud. It receives
 an outbox dispatch handle and a Meridian client at construction. The caller supplies the

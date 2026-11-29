@@ -4,8 +4,8 @@ Owns reusable customer-side synchronization orchestration.
 
 `SyncEngine` runs each producer and the sender in separate supervised tasks. A producer polls
 immediately and waits for the configured interval after each poll. Its `ProducerContext` carries
-local credential access and a pooled connection when it requests ad-hoc SQL. Completed polls
-wake the sender after the connection is released, including when a poll returns an error.
+local credential access and lets the producer request a pooled connection or a write transaction.
+Completed polls wake the sender, including when a poll returns an error.
 
 The sender flushes on startup and after producer notifications. Failed flushes retry after the
 configured delay. The default producer interval is 60 seconds and the default delivery retry

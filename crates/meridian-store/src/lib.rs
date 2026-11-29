@@ -6,6 +6,7 @@ use std::path::Path;
 use sqlx::{
    Sqlite,
    SqlitePool,
+   Transaction,
    migrate::{
       MigrateError,
       Migrator,
@@ -34,6 +35,7 @@ pub use batches::{
 };
 pub use dispatch::Dispatch;
 pub use ingest::steam::Ingestion as SteamIngest;
+pub use messages::enqueue_in_transaction;
 pub use registration::AgentRegistration;
 pub use sqlx::SqliteConnection;
 pub use types::{
@@ -47,6 +49,12 @@ pub use types::{
    StudioId,
    SyncEnvelopeV1,
 };
+
+/// A SQLite connection checked out from the outbox pool.
+pub type PooledSqliteConnection = PoolConnection<Sqlite>;
+
+/// A SQLite transaction shared by related store operations.
+pub type SqliteTransaction<'connection> = Transaction<'connection, Sqlite>;
 
 /// Owns the SQLite connection pool for local persistence.
 pub struct Outbox {
@@ -68,7 +76,7 @@ impl Outbox {
    /// Binds the database to a studio and agent. Repeating the same binding
    /// succeeds, and changing either ID requires a fresh database.
    pub async fn register_agent(&self, registration: &AgentRegistration) -> Result<(), OutboxError> {
-      let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+      let mut transaction = self.begin_write().await?;
       registration.bind(&mut transaction).await?;
       transaction.commit().await?;
       Ok(())
@@ -81,23 +89,11 @@ impl Outbox {
       source_batch_process_id: i64,
       games: Vec<GameV1>,
    ) -> Result<MessageId, OutboxError> {
-      let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+      let mut transaction = self.begin_write().await?;
       let message_id =
-         messages::enqueue_in_transaction(&mut transaction, source_batch_process_id, games).await?;
+         enqueue_in_transaction(&mut transaction, source_batch_process_id, games).await?;
       transaction.commit().await?;
       Ok(message_id)
-   }
-
-   /// Creates a batch lifecycle handler backed by this outbox's pool.
-   #[must_use]
-   pub fn batch_process_handler(&self) -> BatchProcessHandler {
-      BatchProcessHandler::new(self.pool.clone())
-   }
-
-   /// Creates a Steam ingestion handler backed by this outbox's pool.
-   #[must_use]
-   pub fn steam_ingestion_handler(&self) -> SteamIngest {
-      SteamIngest::new(self.pool.clone())
    }
 
    /// Creates a dispatch handle backed by the shared outbox pool.
@@ -106,12 +102,18 @@ impl Outbox {
       Dispatch::new(self.pool.clone())
    }
 
-   /// Checks out a pooled connection for the engine to inject into a producer
-   /// that needs ad-hoc SQL queries.
+   /// Checks out a connection for ad-hoc SQL.
    ///
    /// Dropping the connection returns it to the pool.
-   pub async fn connection(&self) -> Result<PoolConnection<Sqlite>, OutboxError> {
+   pub async fn connection(&self) -> Result<PooledSqliteConnection, OutboxError> {
       Ok(self.pool.acquire().await?)
+   }
+
+   /// Starts an immediate write transaction on one pooled connection.
+   ///
+   /// Commit or roll back after the related database operations finish.
+   pub async fn begin_write(&self) -> Result<SqliteTransaction<'_>, OutboxError> {
+      Ok(self.pool.begin_with("BEGIN IMMEDIATE").await?)
    }
 
    async fn open_with_migrator(

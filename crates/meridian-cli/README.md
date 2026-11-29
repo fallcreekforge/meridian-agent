@@ -19,8 +19,10 @@ Omitting it selects the per-user SQLite default below. If no default is availabl
 `databasePath` explicitly.
 
 `agent` creates the database file and parent directories when needed, applies bundled
-migrations and lookup seeds, and starts the engine with the selected sources. Ctrl+C requests
-graceful shutdown. SIGTERM also requests graceful shutdown on Unix.
+migrations and lookup seeds, and starts the engine with the selected sources. On Unix, the
+database must deny access to group and others. Use `chmod 600` on an existing database before
+starting the agent if its permissions are broader. Ctrl+C requests graceful shutdown. SIGTERM
+also requests graceful shutdown on Unix.
 
 `status` checks that configuration and credentials can be loaded; it does not check platform
 connectivity or whether an agent is running. It reports the resolved database path without opening

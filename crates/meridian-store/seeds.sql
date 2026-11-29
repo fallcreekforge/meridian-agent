@@ -8,6 +8,19 @@ WHERE NOT EXISTS (
     WHERE name = 'steam'
 );
 
+WITH batch_types (name) AS (
+    VALUES ('ingestion'), ('dispatch')
+)
+
+INSERT INTO mer_batch_process_type (name)
+SELECT batch_types.name
+FROM batch_types
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM mer_batch_process_type
+    WHERE mer_batch_process_type.name = batch_types.name
+);
+
 WITH batch_statuses (name) AS (
     VALUES ('open'), ('closed')
 )

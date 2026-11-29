@@ -9,10 +9,11 @@ persistence, platform adapters, and local orchestration. These types live in
 [Architecture: Current state](../../ARCHITECTURE.md#current-state) for shared-type placement
 and implementation status.
 
-Platform adapters receive concrete ingestion handles for their collected data.
-`Outbox::batch_process_handler` provides the shared batch lifecycle operations. Opening and
-closing a batch each commit in their own transaction. SQLite operations and atomic source-data,
-checkpoint, and outbox updates belong in this crate.
+Platform adapters receive concrete ingestion handles for their collected data, with a shared
+`BatchProcessHandler` for batch lifecycle operations. `Outbox::begin_write` starts a write
+transaction that can be passed to the batch handler and `enqueue_in_transaction` and used for
+ad-hoc SQL. The caller commits or rolls back the transaction as a unit. SQLite operations and
+atomic source-data, checkpoint, and outbox updates belong in this crate.
 
 `Outbox::register_agent` binds a database to the studio and agent IDs supplied by enrollment.
 Repeating the same binding succeeds. A different studio or agent uses a fresh database.

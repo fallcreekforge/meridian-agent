@@ -1,7 +1,3 @@
-use sqlx::{
-   Sqlite,
-   Transaction,
-};
 use uuid::Uuid;
 
 use crate::{
@@ -9,12 +5,15 @@ use crate::{
    GameV1,
    MessageId,
    OutboxError,
+   SqliteTransaction,
    SyncEnvelopeV1,
 };
 
-/// Queues an envelope in the caller's transaction.
-pub(crate) async fn enqueue_in_transaction(
-   transaction: &mut Transaction<'_, Sqlite>,
+/// Queues an envelope and returns its message ID within the caller's
+/// transaction. The caller commits or rolls back the transaction with the
+/// related writes.
+pub async fn enqueue_in_transaction(
+   transaction: &mut SqliteTransaction<'_>,
    source_batch_process_id: i64,
    games: Vec<GameV1>,
 ) -> Result<MessageId, OutboxError> {
