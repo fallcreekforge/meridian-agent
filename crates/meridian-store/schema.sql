@@ -1,9 +1,15 @@
 -- Declarative SQLite schema.
 -- Define tables, indexes, and constraints here.
 
+CREATE TABLE IF NOT EXISTS mer_agent_registration (
+    registration_id INTEGER PRIMARY KEY CHECK (registration_id = 1),
+    studio_id       TEXT NOT NULL,
+    agent_id        TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS mer_platform (
     platform_id INTEGER PRIMARY KEY,
-    name        TEXT
+    name        TEXT NOT NULL UNIQUE
 );
 
 CREATE TABLE IF NOT EXISTS mer_error (
@@ -29,11 +35,11 @@ CREATE TABLE IF NOT EXISTS mer_application (
 
 CREATE TABLE IF NOT EXISTS mer_batch_process (
     batch_process_id        INTEGER PRIMARY KEY,
-    process_start           TEXT,
+    process_start           TEXT NOT NULL,
     process_end             TEXT,
-    batch_process_type_id   INTEGER,
-    batch_process_status_id INTEGER,
-    platform_id             INTEGER,
+    batch_process_type_id   INTEGER NOT NULL,
+    batch_process_status_id INTEGER NOT NULL,
+    platform_id             INTEGER NOT NULL,
 
     FOREIGN KEY (batch_process_type_id) REFERENCES mer_batch_process_type (
         batch_process_type_id
@@ -46,12 +52,12 @@ CREATE TABLE IF NOT EXISTS mer_batch_process (
 
 CREATE TABLE IF NOT EXISTS mer_batch_process_type (
     batch_process_type_id INTEGER PRIMARY KEY,
-    name                  TEXT
+    name                  TEXT NOT NULL UNIQUE
 );
 
 CREATE TABLE IF NOT EXISTS mer_batch_process_status (
     batch_process_status_id INTEGER PRIMARY KEY,
-    name                    TEXT
+    name                    TEXT NOT NULL UNIQUE
 );
 
 CREATE TABLE IF NOT EXISTS mer_batch_process_error (
@@ -99,8 +105,7 @@ CREATE TABLE IF NOT EXISTS steam_partner_highwatermark (
     partner_highwatermark_id INTEGER PRIMARY KEY,
     value                    TEXT NOT NULL,
 
-    -- 1:1 relationship with mer_batch_process_id
-    batch_process_id         INTEGER NOT NULL,
+    batch_process_id         INTEGER NOT NULL UNIQUE,
 
     FOREIGN KEY (batch_process_id) REFERENCES mer_batch_process (
         batch_process_id
@@ -115,12 +120,12 @@ CREATE TABLE IF NOT EXISTS steam_app_type (
 CREATE TABLE IF NOT EXISTS steam_detailed_sales_result (
     detailed_sales_result_id      INTEGER PRIMARY KEY,
     application_id                INTEGER NOT NULL,
-    batch_process_id              TEXT,
+    batch_process_id              INTEGER NOT NULL,
 
     -- Steam: CPartnerFinancials_DetailedSalesResult
     partnerid                     INTEGER,
     partner_name                  TEXT,
-    "date"                        TEXT,
+    "date"                        TEXT NOT NULL,
     line_item_type                TEXT,
     package_id                    INTEGER,
     package_name                  TEXT,

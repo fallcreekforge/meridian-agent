@@ -209,6 +209,11 @@ async fn failed_open_rolls_back_batch_and_process_type() {
 async fn closing_a_failed_batch_preserves_its_status_and_end_time() {
    let database = TestDatabase::new();
    let outbox = database.open().await;
+   let batches = outbox.batch_process_handler();
+   let batch_id = batches
+      .open_batch_process(Platform::Steam, "synthetic collection")
+      .await
+      .unwrap();
    let failed_id: i64 = sqlx::query_scalar(
       "INSERT INTO mer_batch_process_status (name) VALUES ('failed')
        RETURNING batch_process_status_id",
@@ -216,16 +221,15 @@ async fn closing_a_failed_batch_preserves_its_status_and_end_time() {
    .fetch_one(&outbox.pool)
    .await
    .unwrap();
-   let batch_id: i64 = sqlx::query_scalar(
-      "INSERT INTO mer_batch_process (process_start, batch_process_status_id)
-       VALUES (CURRENT_TIMESTAMP, ?1) RETURNING batch_process_id",
+   sqlx::query(
+      "UPDATE mer_batch_process SET batch_process_status_id = ?1 WHERE batch_process_id = ?2",
    )
    .bind(failed_id)
-   .fetch_one(&outbox.pool)
+   .bind(batch_id)
+   .execute(&outbox.pool)
    .await
    .unwrap();
 
-   let batches = outbox.batch_process_handler();
    assert!(matches!(
       batches.close_batch_process(batch_id).await,
       Err(BatchProcessError::BatchNotOpen(id)) if id == batch_id

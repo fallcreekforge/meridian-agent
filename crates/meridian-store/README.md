@@ -14,6 +14,11 @@ Platform adapters receive concrete ingestion handles for their collected data.
 closing a batch each commit in their own transaction. SQLite operations and atomic source-data,
 checkpoint, and outbox updates belong in this crate.
 
+`Outbox::register_agent` binds a database to the studio and agent IDs supplied by enrollment.
+Repeating the same binding succeeds. A different studio or agent uses a fresh database.
+`Outbox::enqueue` persists those IDs and a new message UUID in the V1 envelope for each
+queued message. Delivery attempts reuse the stored envelope.
+
 Develop the schema declaratively. Released clients apply bundled migrations in version order.
 Post-release migrations are forward-only and non-destructive.
 

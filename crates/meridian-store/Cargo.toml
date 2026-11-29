@@ -7,13 +7,14 @@ license.workspace      = true
 repository.workspace   = true
 
 [dependencies]
-serde.workspace     = true
-sqlx                = { features = [ "macros", "migrate" ], workspace = true }
-thiserror.workspace = true
+serde.workspace      = true
+serde_json.workspace = true
+sqlx                 = { features = [ "macros", "migrate" ], workspace = true }
+thiserror.workspace  = true
+uuid                 = { features = [ "serde", "v4" ], version = "1" }
 
 [dev-dependencies]
-serde_json.workspace = true
-tokio.workspace      = true
+tokio.workspace = true
 
 [lints]
 workspace = true

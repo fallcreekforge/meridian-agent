@@ -66,17 +66,13 @@ pub(crate) async fn open_in_transaction(
    let platform_name = match platform {
       Platform::Steam => "steam",
    };
-   let platform_id: i64 = sqlx::query_scalar(
-      "SELECT platform_id FROM mer_platform WHERE name = ?1 ORDER BY platform_id LIMIT 1",
-   )
-   .bind(platform_name)
-   .fetch_one(&mut **transaction)
-   .await?;
-   // SQLite serializes writers because process type names have no unique
-   // constraint.
+   let platform_id: i64 =
+      sqlx::query_scalar("SELECT platform_id FROM mer_platform WHERE name = ?1")
+         .bind(platform_name)
+         .fetch_one(&mut **transaction)
+         .await?;
    sqlx::query(
-      "INSERT INTO mer_batch_process_type (name)
-       SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM mer_batch_process_type WHERE name = ?1)",
+      "INSERT INTO mer_batch_process_type (name) VALUES (?1) ON CONFLICT (name) DO NOTHING",
    )
    .bind(process_type)
    .execute(&mut **transaction)
@@ -87,7 +83,7 @@ pub(crate) async fn open_in_transaction(
           (process_start, batch_process_type_id, batch_process_status_id, platform_id)
        VALUES (
           CURRENT_TIMESTAMP,
-          (SELECT MIN(batch_process_type_id) FROM mer_batch_process_type WHERE name = ?1),
+          (SELECT batch_process_type_id FROM mer_batch_process_type WHERE name = ?1),
           ?2,
           ?3
        )
@@ -111,8 +107,8 @@ pub(crate) async fn close_in_transaction(
    let result = sqlx::query(
       "UPDATE mer_batch_process
        SET process_end = CURRENT_TIMESTAMP, batch_process_status_id = ?1
-       WHERE batch_process_id = ?2 AND process_start IS NOT NULL AND process_end IS NULL
-         AND batch_process_status_id IN (
+       WHERE batch_process_id = ?2 AND process_end IS NULL
+         AND batch_process_status_id = (
             SELECT batch_process_status_id FROM mer_batch_process_status WHERE name = 'open'
          )",
    )
@@ -128,8 +124,7 @@ pub(crate) async fn close_in_transaction(
 
 async fn batch_status(connection: &mut SqliteConnection, name: &str) -> Result<i64, sqlx::Error> {
    sqlx::query_scalar(
-      "SELECT batch_process_status_id FROM mer_batch_process_status
-       WHERE name = ?1 ORDER BY batch_process_status_id LIMIT 1",
+      "SELECT batch_process_status_id FROM mer_batch_process_status WHERE name = ?1",
    )
    .bind(name)
    .fetch_one(connection)

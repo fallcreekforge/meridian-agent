@@ -32,11 +32,13 @@ use tokio::{
    },
    task::JoinSet,
    time::{
+      Instant,
       sleep,
-      timeout,
+      timeout_at,
    },
 };
 
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const WORKER_FAILURE_GRACE: Duration = Duration::from_secs(1);
 
 /// Runs producer polling and outbound delivery with customer-controlled
@@ -82,9 +84,9 @@ impl SyncEngine {
    /// Runs the producers and sender until shutdown or an unexpected worker
    /// exit.
    ///
-   /// During requested shutdown, workers finish their in-flight operations.
-   /// After an unexpected exit, remaining workers get a bounded grace period
-   /// before cancellation.
+   /// Workers get five seconds to finish in-flight operations during requested
+   /// shutdown. An unexpected worker exit limits the remaining wait to one
+   /// second. The engine cancels workers that exceed the deadline.
    pub async fn run_until(self, shutdown: impl Future<Output = ()>) -> Result<(), SyncEngineError> {
       if self.poll_interval.is_zero() || self.retry_delay.is_zero() {
          return Err(SyncEngineError::InvalidInterval);
@@ -117,14 +119,20 @@ impl SyncEngine {
          _ = tasks.join_next() => true,
       };
       stop.send_replace(true);
+      let shutdown_deadline = Instant::now() + SHUTDOWN_GRACE;
       while !failed {
-         let Some(result) = tasks.join_next().await else {
-            return Ok(());
-         };
-         failed = result.is_err();
+         match timeout_at(shutdown_deadline, tasks.join_next()).await {
+            Ok(Some(result)) => failed = result.is_err(),
+            Ok(None) => return Ok(()),
+            Err(_) => {
+               tasks.abort_all();
+               return Err(SyncEngineError::ShutdownTimedOut);
+            },
+         }
       }
 
-      let _ = timeout(WORKER_FAILURE_GRACE, async {
+      let failure_deadline = shutdown_deadline.min(Instant::now() + WORKER_FAILURE_GRACE);
+      let _ = timeout_at(failure_deadline, async {
          while tasks.join_next().await.is_some() {}
       })
       .await;
@@ -211,6 +219,8 @@ pub enum SyncEngineError {
    InvalidInterval,
    #[error("A synchronization worker failed unexpectedly.")]
    WorkerFailed,
+   #[error("The synchronization workers did not finish before the shutdown deadline.")]
+   ShutdownTimedOut,
    #[error(transparent)]
    Outbox(#[from] OutboxError),
    #[error(transparent)]
@@ -263,6 +273,7 @@ mod tests {
       Producer,
       ProducerContext,
       ProducerError,
+      SHUTDOWN_GRACE,
       SyncEngine,
       SyncEngineError,
       WORKER_FAILURE_GRACE,
@@ -408,6 +419,33 @@ mod tests {
       .await;
       let _ = fs::remove_file(path);
       result.expect("the stalled sender must be cancelled after the worker failure");
+   }
+
+   #[tokio::test]
+   async fn requested_shutdown_cancels_a_stalled_worker_at_the_deadline() {
+      let (path, outbox) = test_outbox().await;
+      let sender_started = Arc::new(Notify::new());
+      let sender_dropped = Arc::new(Notify::new());
+      let engine = SyncEngine::builder()
+         .credential_store(Arc::new(TestCredentials(SecretString::from("SYNTHETIC"))))
+         .outbox(outbox)
+         .producers(Vec::new())
+         .sender(Box::new(StalledSender {
+            started: Arc::clone(&sender_started),
+            dropped: Arc::clone(&sender_dropped),
+         }))
+         .build();
+
+      let result = timeout(SHUTDOWN_GRACE + Duration::from_secs(5), async {
+         assert!(matches!(
+            engine.run_until(sender_started.notified()).await,
+            Err(SyncEngineError::ShutdownTimedOut)
+         ));
+         sender_dropped.notified().await;
+      })
+      .await;
+      let _ = fs::remove_file(path);
+      result.expect("the stalled sender must be cancelled after the shutdown deadline");
    }
 
    #[tokio::test]

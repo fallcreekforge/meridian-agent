@@ -9,9 +9,10 @@ wake the sender after the connection is released, including when a poll returns 
 
 The sender flushes on startup and after producer notifications. Failed flushes retry after the
 configured delay. The default producer interval is 60 seconds and the default delivery retry
-delay is 5 seconds. Call `run_until` with a shutdown future to stop the loops and let in-flight
-operations finish. After an unexpected worker exit, the engine grants remaining workers one
-second to finish and cancels any that are still running.
+delay is 5 seconds. Call `run_until` with a shutdown future to stop the loops and give in-flight
+operations up to five seconds to finish. The engine cancels remaining workers at the deadline
+and returns `ShutdownTimedOut`. An unexpected worker exit limits the remaining wait to one second
+and returns `WorkerFailed`.
 
 Platform adapters own collection and delivery coordination. The store owns persistence
 operations and transactions. See [Architecture: Current state](../../ARCHITECTURE.md#current-state)

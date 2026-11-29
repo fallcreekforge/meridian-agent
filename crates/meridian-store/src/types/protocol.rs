@@ -4,6 +4,8 @@ use serde::{
 };
 
 use super::{
+   AgentId,
+   MessageId,
    Platform,
    PlatformGameId,
    StudioId,
@@ -38,15 +40,25 @@ pub struct GameV1 {
 pub struct SyncEnvelopeV1 {
    pub protocol_version: ProtocolVersion,
    pub studio_id:        StudioId,
+   pub agent_id:         AgentId,
+   /// Keep this ID for every delivery attempt of the persisted envelope.
+   pub message_id:       MessageId,
    pub games:            Vec<GameV1>,
 }
 
 impl SyncEnvelopeV1 {
    #[must_use]
-   pub fn new(studio_id: StudioId, games: Vec<GameV1>) -> Self {
+   pub fn new(
+      studio_id: StudioId,
+      agent_id: AgentId,
+      message_id: MessageId,
+      games: Vec<GameV1>,
+   ) -> Self {
       Self {
          protocol_version: ProtocolVersion::V1,
          studio_id,
+         agent_id,
+         message_id,
          games,
       }
    }
@@ -58,21 +70,32 @@ mod tests {
       Value,
       json,
    };
+   use uuid::Uuid;
 
    use super::{
+      AgentId,
       GameV1,
+      MessageId,
       Platform,
       PlatformGameId,
       StudioId,
       SyncEnvelopeV1,
    };
 
+   const AGENT_ID: &str = "8a7e2a12-91c6-47d1-bcde-02840eb58f98";
+   const MESSAGE_ID: &str = "bea89f8a-881d-4d9a-8498-736b35c233f7";
+
    fn sample_envelope() -> SyncEnvelopeV1 {
-      SyncEnvelopeV1::new(StudioId::new("studio_test"), vec![GameV1 {
-         platform:         Platform::Steam,
-         platform_game_id: PlatformGameId::new("platform_game_test"),
-         name:             String::from("Test Game"),
-      }])
+      SyncEnvelopeV1::new(
+         StudioId::new("studio_test"),
+         AgentId::from(Uuid::parse_str(AGENT_ID).unwrap()),
+         MessageId::from(Uuid::parse_str(MESSAGE_ID).unwrap()),
+         vec![GameV1 {
+            platform:         Platform::Steam,
+            platform_game_id: PlatformGameId::new("platform_game_test"),
+            name:             String::from("Test Game"),
+         }],
+      )
    }
 
    #[test]
@@ -87,6 +110,8 @@ mod tests {
          json!({
             "protocol_version": "1",
             "studio_id": "studio_test",
+            "agent_id": AGENT_ID,
+            "message_id": MESSAGE_ID,
             "games": [{
                "platform": "steam",
                "platform_game_id": "platform_game_test",
@@ -94,6 +119,24 @@ mod tests {
             }]
          })
       );
+   }
+
+   #[test]
+   fn envelope_requires_valid_uuid_identifiers() {
+      for field in ["agent_id", "message_id"] {
+         let mut encoded =
+            serde_json::to_value(sample_envelope()).expect("sample should serialize");
+         encoded[field] = json!("not-a-uuid");
+         serde_json::from_value::<SyncEnvelopeV1>(encoded.clone())
+            .expect_err("invalid UUID must be rejected");
+
+         encoded
+            .as_object_mut()
+            .expect("sample is an object")
+            .remove(field);
+         serde_json::from_value::<SyncEnvelopeV1>(encoded)
+            .expect_err("missing UUID must be rejected");
+      }
    }
 
    #[test]

@@ -5,6 +5,8 @@ mod protocol;
 
 pub use game::PlatformGame;
 pub use identifiers::{
+   AgentId,
+   MessageId,
    PlatformGameId,
    StudioId,
 };

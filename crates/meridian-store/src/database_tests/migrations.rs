@@ -15,6 +15,10 @@ use crate::{
 
 const INITIAL: &str = include_str!("../../tests/fixtures/database.sql");
 const REBUILD: &str = include_str!("../../tests/fixtures/rebuild.sql");
+const INITIAL_SCHEMA: (&str, &str) = (
+   "20261111224827_initial_schema.sql",
+   include_str!("../../migrations/20261111224827_initial_schema.sql"),
+);
 
 #[tokio::test]
 async fn bundled_startup_initializes_history_and_lookup_rows() {
@@ -44,17 +48,26 @@ async fn bundled_startup_initializes_history_and_lookup_rows() {
 }
 
 #[tokio::test]
-async fn reopening_inserts_missing_seeds_and_preserves_existing_lookup_ids() {
+async fn upgrading_inserts_missing_seeds_and_preserves_batch_data() {
    let database = TestDatabase::new();
-   let previous = Outbox::open_with_migrator(&database.path, &BUNDLED, "")
+   let initial = database.migrator(&[INITIAL_SCHEMA]).await;
+   let previous = Outbox::open_with_migrator(&database.path, &initial, "")
       .await
       .unwrap();
    sqlx::raw_sql(
       "INSERT INTO mer_platform (platform_id, name) VALUES (17, 'steam');
        INSERT INTO mer_batch_process_status (batch_process_status_id, name) VALUES (41, 'open');
+       INSERT INTO mer_batch_process_type (batch_process_type_id, name)
+       VALUES (13, 'synthetic collection');
        INSERT INTO mer_batch_process
-          (batch_process_id, process_start, batch_process_status_id, platform_id)
-       VALUES (1, CURRENT_TIMESTAMP, 41, 17);",
+          (batch_process_id, process_start, batch_process_type_id,
+           batch_process_status_id, platform_id)
+       VALUES (1, CURRENT_TIMESTAMP, 13, 41, 17);
+       INSERT INTO steam_partner_highwatermark (value, batch_process_id) VALUES ('12345', 1);
+       INSERT INTO mer_application (application_id, steam_app_id) VALUES (7, 42);
+       INSERT INTO steam_detailed_sales_result
+          (application_id, batch_process_id, date, net_sales_usd)
+       VALUES (7, '1', '2026-11-01', '12.3456');",
    )
    .execute(&previous.pool)
    .await
@@ -63,17 +76,31 @@ async fn reopening_inserts_missing_seeds_and_preserves_existing_lookup_ids() {
 
    for _ in 0..2_usize {
       let reopened = Outbox::open(&database.path).await.unwrap();
-      let ids: (i64, i64) = sqlx::query_as(
-         "SELECT p.platform_id, s.batch_process_status_id
+      let ids: (i64, i64, i64) = sqlx::query_as(
+         "SELECT p.platform_id, s.batch_process_status_id, t.batch_process_type_id
           FROM mer_batch_process AS b
           JOIN mer_platform AS p USING (platform_id)
           JOIN mer_batch_process_status AS s USING (batch_process_status_id)
+          JOIN mer_batch_process_type AS t USING (batch_process_type_id)
           WHERE b.batch_process_id = 1 AND p.name = 'steam' AND s.name = 'open'",
       )
       .fetch_one(&reopened.pool)
       .await
       .unwrap();
-      assert_eq!(ids, (17, 41));
+      assert_eq!(ids, (17, 41, 13));
+      let (batch_id, watermark, date, amount): (i64, String, String, String) = sqlx::query_as(
+         "SELECT r.batch_process_id, w.value, r.date, r.net_sales_usd
+          FROM steam_detailed_sales_result AS r
+          JOIN steam_partner_highwatermark AS w USING (batch_process_id)
+          WHERE r.application_id = 7",
+      )
+      .fetch_one(&reopened.pool)
+      .await
+      .unwrap();
+      assert_eq!(batch_id, 1);
+      assert_eq!(watermark, "12345");
+      assert_eq!(date, "2026-11-01");
+      assert_eq!(amount, "12.3456");
       let counts: (i64, i64, i64) = sqlx::query_as(
          "SELECT (SELECT count(*) FROM mer_platform WHERE name = 'steam'),
                  (SELECT count(*) FROM mer_batch_process_status WHERE name = 'open'),
@@ -85,6 +112,47 @@ async fn reopening_inserts_missing_seeds_and_preserves_existing_lookup_ids() {
       assert_eq!(counts, (1, 1, 1));
       reopened.pool.close().await;
    }
+}
+
+#[tokio::test]
+async fn duplicate_checkpoints_roll_back_the_upgrade() {
+   let database = TestDatabase::new();
+   let initial = database.migrator(&[INITIAL_SCHEMA]).await;
+   let previous = Outbox::open_with_migrator(&database.path, &initial, "")
+      .await
+      .unwrap();
+   sqlx::raw_sql(
+      "INSERT INTO mer_platform VALUES (17, 'steam');
+       INSERT INTO mer_batch_process_type VALUES (13, 'synthetic collection');
+       INSERT INTO mer_batch_process_status VALUES (41, 'open');
+       INSERT INTO mer_batch_process
+          (batch_process_id, process_start, batch_process_type_id,
+           batch_process_status_id, platform_id)
+       VALUES (1, CURRENT_TIMESTAMP, 13, 41, 17);
+       INSERT INTO steam_partner_highwatermark (value, batch_process_id)
+       VALUES ('12345', 1), ('12346', 1);",
+   )
+   .execute(&previous.pool)
+   .await
+   .unwrap();
+   previous.pool.close().await;
+
+   assert!(matches!(
+      Outbox::open(&database.path).await,
+      Err(OutboxError::Migration(MigrateError::ExecuteMigration(error, _)))
+         if error.as_database_error().is_some_and(DatabaseError::is_unique_violation)
+   ));
+   let reopened = Outbox::open_with_migrator(&database.path, &initial, "")
+      .await
+      .unwrap();
+   let checkpoints: Vec<String> = sqlx::query_scalar(
+      "SELECT value FROM steam_partner_highwatermark WHERE batch_process_id = 1 ORDER BY value",
+   )
+   .fetch_all(&reopened.pool)
+   .await
+   .unwrap();
+   assert_eq!(checkpoints, ["12345", "12346"]);
+   reopened.pool.close().await;
 }
 
 #[tokio::test]

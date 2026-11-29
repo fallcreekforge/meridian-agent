@@ -16,6 +16,8 @@ Arrows below are normal workspace dependencies.
 ```text
 meridian-cli ──────────────► meridian-platform
        ├───────────────────► meridian-credential-store
+       ├───────────────────► meridian-store (Outbox)
+       ├───────────────────► meridian-sync (SyncEngine)
        └───────────────────► meridian-utils
 
 meridian-sync ─────────────► meridian-credential-store
@@ -36,7 +38,8 @@ The CLI and file credential backend use `meridian-utils::config_file` for JSON e
 buffered reads, and deserialization. Callers own their schemas. The loader discards deserializer
 messages so invalid secret values cannot appear in errors.
 
-Configuration lookup uses per-user defaults, with an explicit path taking precedence:
+Configuration lookup uses per-user defaults, with an explicit path taking precedence.
+The CLI routes diagnostic events through a process-wide `tracing` subscriber to stderr.
 
 ```text
 --config supplied ────────► explicit configuration file
@@ -48,13 +51,18 @@ databasePath supplied ───► absolute path or path relative to configurati
 Linux database default ──► $XDG_STATE_HOME/meridian/meridian.db
                            (fallback: $HOME/.local/state/meridian/meridian.db)
 Windows database default ► %LOCALAPPDATA%\Meridian\meridian.db
+
+CLI diagnostics ─────────► tracing subscriber ──► stderr
+status report ───────────► stdout
 ```
 
 The non-secret configuration lists games by name with explicit platforms per game.
 The CLI's `status` command validates configuration and credential loading and reports the
 resolved database path without opening the database, constructing a runtime, or contacting platforms.
-CLI runtime wiring, name-to-ID resolution, and collection filtering remain planned;
-`sync` and `agent` report that execution is not implemented.
+`agent` creates the configured database file if needed, opens the outbox, and creates producers
+from the configured platforms. It starts `SyncEngine` with the loaded credentials and a sender.
+Ctrl+C requests shutdown, as does SIGTERM on Unix. Name-to-ID resolution and collection
+filtering remain planned.
 
 `meridian-platform::create_sources` returns a typed unavailable error for a Steam selection.
 An empty platform selection produces an empty list.
@@ -62,9 +70,9 @@ An empty platform selection produces an empty list.
 `SyncEngine` supervises a recurring task for each producer and one sender task. Producer tasks
 start polling independently and notify the sender after each completed poll. The sender flushes
 on startup, flushes again when notified, and retries delivery errors after a delay. A shutdown
-signal stops recurring work and the engine waits for in-flight calls to finish. After an
-unexpected worker exit, the engine gives the remaining workers one second to finish and cancels
-any that are still running.
+signal stops recurring work and gives in-flight calls up to five seconds to finish. An
+unexpected worker exit limits the remaining wait to one second. The engine cancels workers
+that are still running at the deadline.
 
 `ProducerContext` carries credentials and a connection checked out from the engine's outbox when
 requested by the producer. `SteamSource` requests a connection and owns an injected
@@ -79,11 +87,14 @@ The Steam API reference describes upstream contracts and collection design requi
 the client does not implement those requests or collection behavior.
 
 ```text
-platform selection + Outbox ──► create_sources
-                                  ├──► empty producer list (empty selection)
-                                  └──► collection unavailable (Steam)
+agent ──► credentials + open Outbox
+   ├──► configured platforms + Outbox ──► create_sources
+   │                                         ├──► empty producer list (empty selection)
+   │                                         └──► collection unavailable (Steam)
+   └──► SyncEngine (producers + MeridianSender)
 
 SyncEngine
+  ├──► shutdown signal ──► stop recurring work ──► cancel workers still running at deadline
   ├──► one task per producer
   │      ├──► Outbox::connection (when the producer requests ad-hoc SQL)
   │      └──► Producer::poll(ProducerContext)
@@ -95,6 +106,11 @@ SyncEngine
 `MeridianSender` is the customer-side `Sender` adapter for Meridian Cloud. It owns an injected
 `Dispatch` handle and `MeridianClient` marker. `SenderContext` carries the Meridian Cloud
 credential for a flush. `MeridianSender::flush` returns a dispatch-unavailable error.
+The CLI supplies a placeholder implementation of the client marker.
+The local store binds a database to one studio and agent through `Outbox::register_agent`.
+`Outbox::enqueue` copies those IDs into the V1 envelope and stores a new message UUID
+with the pending outbox row. Cloud enrollment and runtime ingestion calls to enqueue
+remain planned.
 
 ```text
 SenderContext (Meridian Cloud credential) ──► MeridianSender::flush
@@ -124,6 +140,8 @@ embedded seeds.sql ─────────► insert missing lookup rows
                                          │
                                          ▼
                               Outbox pool (foreign keys enabled)
+                               ├──► Outbox::register_agent → mer_agent_registration
+                               ├──► Outbox::enqueue → registration IDs + message UUID in payload
                                ├──► Outbox::batch_process_handler → BatchProcessHandler
                                │                                    ├──► open batch transaction
                                │                                    └──► close batch transaction
@@ -183,6 +201,7 @@ CredentialStore ──► typed platform adapter
                          │
                          ▼
               public versioned sync protocol
+              (studio, agent, and message IDs)
 
 ════════════════════════ TRUST BOUNDARY ════════════════════════
 
@@ -207,9 +226,9 @@ acknowledgement transactions. Related batch writes join the transaction that cha
 state. The cloud request runs between those transactions.
 Within the workspace, `meridian-store::types` declares the shared identifiers, supported-platform
 values, and versioned envelope types, and the crate root re-exports them for platform and local
-crates. The shared re-exported surface is `StudioId`, `PlatformGameId`, `Platform`,
-`PlatformGame`, `ProtocolVersion`, `GameV1`, and `SyncEnvelopeV1`. Shared contracts are distinct
-from persistence-specific types.
+crates. The shared re-exported surface is `StudioId`, `AgentId`, `MessageId`,
+`PlatformGameId`, `Platform`, `PlatformGame`, `ProtocolVersion`, `GameV1`, and `SyncEnvelopeV1`.
+Shared contracts are distinct from persistence-specific types.
 
 Types are shared by meaning rather than by field similarity:
 
@@ -220,6 +239,8 @@ Types are shared by meaning rather than by field similarity:
 | `GameV1` | Shared V1 outbound allowlist: platform, resolved ID, and name. Separate from discovery records. |
 | `Platform` | One shared enum used by configuration, producers, dispatch, and protocol records. |
 | `StudioId`, `PlatformGameId` | Distinct shared string identifiers; studio and game identities are not interchangeable. |
+| `AgentId` | UUID identifying a registered agent across restarts. |
+| `MessageId` | UUID identifying a persisted envelope across delivery attempts. |
 | `SecretString` | The credential crate re-exports the `secrecy` type; secret file fields and client arguments use that same type. |
 
 Shared types are defined once in `meridian-store`. The platform crate re-exports the discovery
@@ -237,6 +258,9 @@ advances its durable watermark, and records the outbound protocol message in the
 Outbox delivery can then retry independently without recollecting or losing acknowledged source
 state. The public protocol explicitly limits what may cross the trust boundary. Platform
 credentials have no representation in the store's outbox or in that protocol.
+
+Delivery retries reuse the message UUID stored in the envelope. Meridian Cloud binds the agent
+UUID to the authenticated studio and scopes message deduplication to that studio.
 
 Schema changes use a declarative development workflow. Release artifacts apply bundled migrations
 in version order. Post-release migrations are forward-only and

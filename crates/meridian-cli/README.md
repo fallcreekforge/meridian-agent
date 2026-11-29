@@ -2,8 +2,8 @@
 
 Builds the `meridian` command-line interface.
 
-The crate owns command parsing and presentation. `agent` is the background runtime entry point;
-operator and development commands use the same reusable behavior from `meridian-sync`.
+The crate owns command parsing and presentation. `agent` starts the background runtime
+through `meridian-sync`.
 
 Pass `--config /path/to/config.json` to select a JSON configuration file. See
 [`sample/config.json`](../../sample/config.json) for an example. Each entry in `games` has a
@@ -17,6 +17,10 @@ relative paths are resolved from the process working directory.
 relative paths are resolved against the configuration file's directory. An empty path is rejected.
 Omitting it selects the per-user SQLite default below. If no default is available, set
 `databasePath` explicitly.
+
+`agent` creates the database file and parent directories when needed, applies bundled
+migrations and lookup seeds, and starts the engine with the selected sources. Ctrl+C requests
+graceful shutdown. SIGTERM also requests graceful shutdown on Unix.
 
 `status` checks that configuration and credentials can be loaded; it does not check platform
 connectivity or whether an agent is running. It reports the resolved database path without opening

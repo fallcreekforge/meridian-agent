@@ -20,3 +20,11 @@ WHERE NOT EXISTS (
     FROM mer_batch_process_status
     WHERE mer_batch_process_status.name = batch_statuses.name
 );
+
+INSERT INTO mer_delivery_state (name)
+SELECT 'pending'
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM mer_delivery_state
+    WHERE name = 'pending'
+);

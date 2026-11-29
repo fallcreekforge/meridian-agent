@@ -20,6 +20,7 @@ version      = "0.1.0"
 meridian-credential-store = { path = "crates/meridian-credential-store" }
 meridian-platform         = { path = "crates/meridian-platform" }
 meridian-store            = { path = "crates/meridian-store" }
+meridian-sync             = { path = "crates/meridian-sync" }
 meridian-utils            = { path = "crates/meridian-utils" }
 
 async-trait = "0.1.92"
@@ -31,6 +32,7 @@ serde_json  = "1"
 sqlx        = { default-features = false, features = [ "runtime-tokio", "sqlite" ], version = "0.9" }
 thiserror   = "2"
 tokio       = { features = [ "full" ], version = "1" }
+tracing     = { default-features = false, version = "0.1" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
