@@ -4,16 +4,28 @@ use meridian_store::{
    Platform,
    SteamIngest,
 };
+use thiserror::Error;
 
-use super::{
-   SteamClient,
-   SteamError,
-};
+use super::client::SteamClient;
 use crate::{
    Producer,
    ProducerContext,
    ProducerError,
 };
+
+#[derive(Debug, Error)]
+pub enum SteamError {
+   #[error("Steam collection is unavailable.")]
+   CollectionUnavailable,
+   #[error("Could not initialize the Steam HTTP client.")]
+   ClientInitialization(#[source] reqwest::Error),
+   #[error("Unrecognized game listed in configuration file")]
+   UnrecognizedGame,
+}
+
+pub(crate) fn create_source() -> Result<Box<dyn Producer>, SteamError> {
+   Err(SteamError::CollectionUnavailable)
+}
 
 /// A Steam platform source with an injected client and store handles.
 #[expect(dead_code)]

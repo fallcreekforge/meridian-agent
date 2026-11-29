@@ -77,9 +77,10 @@ that are still running at the deadline.
 
 `ProducerContext` carries credentials and lets the producer check out a connection for ad-hoc
 SQL or begin a write transaction from the engine's outbox. The engine passes the context at
-the start of each poll. `SteamSource` owns an injected `SteamClient`, `SteamIngest`, and
-`BatchProcessHandler`. Batch operations, ad-hoc SQL, and `SteamIngest::enqueue_message` can share
-the caller's transaction. Closing requires an open status and a missing end time.
+the start of each poll. The context encapsulates the outbox reference. `SteamSource` owns an
+injected `SteamClient`, `SteamIngest`, and `BatchProcessHandler`. Batch operations, ad-hoc SQL,
+and `SteamIngest::enqueue_message` can share the caller's transaction. Closing requires an open
+status and a missing end time.
 `SteamClient` is a marker contract.
 `SteamSource::poll` returns the typed unavailable error. Writes for collected data and dispatch
 database operations remain planned.

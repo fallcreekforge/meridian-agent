@@ -1,12 +1,25 @@
 use async_trait::async_trait;
 use meridian_store::Dispatch;
 
-use super::client::MeridianClient;
+use super::client::{
+   MeridianClient,
+   UnavailableMeridianClient,
+};
 use crate::{
    Sender,
    SenderContext,
    SenderError,
 };
+
+/// Creates the Meridian Cloud sender for the agent runtime.
+#[must_use]
+pub fn create_sender() -> Box<dyn Sender> {
+   Box::new(
+      MeridianSender::builder()
+         .client(Box::new(UnavailableMeridianClient))
+         .build(),
+   )
+}
 
 /// Customer-side adapter for outbound deliveries to Meridian Cloud.
 pub struct MeridianSender {

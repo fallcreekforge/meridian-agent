@@ -27,3 +27,7 @@ The upstream API reference, Valve's response examples, and synthetic edge cases 
 
 Import orchestration contracts and `Platform` from the crate root. Concrete adapters and clients
 are exposed through `steam` and `meridian_cloud`. Import persistence handles from `meridian_store`.
+
+Each concrete implementation exposes its API through `mod.rs`. Its worker and factory live in
+`adapter.rs`, and its client contract and implementation live in `client.rs`. Define errors
+alongside the adapter or client that owns them and re-export public errors through `mod.rs`.
