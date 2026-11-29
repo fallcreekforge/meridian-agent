@@ -19,10 +19,11 @@ meridian-cli ──────────────► meridian-platform
        └───────────────────► meridian-utils
 
 meridian-local ────────────► meridian-credential-store
-       └───────────────────► meridian-platform
+       ├───────────────────► meridian-platform
+       └───────────────────► meridian-store (Outbox)
 
 meridian-platform ─────────► meridian-credential-store
-       └───────────────────► meridian-store (shared types and Ingest)
+       └───────────────────► meridian-store (shared types, store handles, and SQLite connection)
 
 meridian-credential-store ─► meridian-utils
 
@@ -52,22 +53,49 @@ Windows database default ► %LOCALAPPDATA%\Meridian\meridian.db
 The non-secret configuration lists games by name with explicit platforms per game.
 The CLI's `status` command validates configuration and credential loading and reports the
 resolved database path without opening the database, constructing a runtime, or contacting platforms.
-Runtime wiring, name-to-ID resolution, and collection filtering remain planned;
+CLI runtime wiring, name-to-ID resolution, and collection filtering remain planned;
 `sync` and `agent` report that execution is not implemented.
 
-`SyncEngine` polls platform-neutral `Producer` implementations. `SteamSource` owns an injected
-`SteamClient` and `meridian-store::Ingest` handle, placing collection and ingestion coordination
-inside the platform adapter. The store owns persistence operations. This ownership is scaffolded:
-`Ingest` is a marker contract without database operations. `SteamClient` is a marker contract
-without request methods; `SteamSource::poll` is unimplemented.
-Scheduling, outbox coordination, ingestion, and dispatch database operations remain planned.
+`meridian-platform::create_sources` builds one producer per selected platform from the
+platform selection and an open outbox. Each producer receives its typed platform client and
+store handles.
+
+`SyncEngine` supervises a recurring task for each producer and one sender task. Producer tasks
+start polling independently and notify the sender after each completed poll. The sender flushes
+on startup, flushes again when notified, and retries delivery errors after a delay. A shutdown
+signal stops recurring work and the engine waits for in-flight calls to finish.
+
+`ProducerContext` carries credentials and a connection checked out from the engine's outbox when
+requested by the producer. `SteamSource` requests a connection and owns an injected
+`SteamClient`, a concrete `SteamIngest` handle, and a `BatchProcessHandler`. The batch handler
+commits open and close independently. Store operations can also compose the batch SQL with
+other writes in a single transaction.
+`Dispatch` and `SteamClient` are marker contracts.
+`SteamSource::poll` is unimplemented. Writes for collected data and dispatch database operations
+remain planned.
 The Steam API reference describes upstream contracts and collection design requirements;
 the client does not implement those requests or collection behavior.
 
 ```text
-SyncEngine ──► Producer::poll ──► SteamSource (unimplemented collection)
-                                  ├── owns steam::SteamClient marker
-                                  └── owns Ingest marker
+platform selection + Outbox ──► create_sources ──► producers
+
+SyncEngine
+  ├──► one task per producer
+  │      ├──► Outbox::connection (when the producer requests ad-hoc SQL)
+  │      └──► Producer::poll(ProducerContext)
+  │                  └──► notify sender on completion
+  └──► one sender task
+         └──► Sender::flush(SenderContext) on startup, notification, or retry
+```
+
+`MeridianSender` is the customer-side `Sender` adapter for Meridian Cloud. It owns an injected
+`Dispatch` handle and `MeridianClient` marker. `SenderContext` carries the Meridian Cloud
+credential for a flush. `MeridianSender::flush` returns a dispatch-unavailable error.
+
+```text
+SenderContext (Meridian Cloud credential) ──► MeridianSender::flush
+                                               ├── owns Dispatch handle
+                                               └── owns MeridianClient marker
 ```
 
 The database opener treats its argument as an existing filesystem path, preserving filename
@@ -75,6 +103,8 @@ characters rather than interpreting them as URL syntax. Pooled connections enfor
 Before creating the pool, `Outbox::open` applies embedded SQL migrations on a dedicated connection.
 Pending migrations and SQLx history commit atomically after a foreign-key integrity check.
 Populated databases without SQLx migration history are rejected.
+The outbox provides owned batch lifecycle, platform ingestion, and dispatch handles backed by
+the pool and exposes connection checkout for the engine.
 
 ```text
 existing filesystem Path ──► dedicated migration connection (foreign keys disabled)
@@ -87,6 +117,12 @@ embedded migrations ──────► transaction: apply SQL + record SQLx h
                                          │
                                          ▼
                               Outbox pool (foreign keys enabled)
+                               ├──► Outbox::batch_process_handler → BatchProcessHandler
+                               │                                    ├──► open batch transaction
+                               │                                    └──► close batch transaction
+                               ├──► Outbox::steam_ingestion_handler → SteamIngest
+                               ├──► Outbox::dispatch_handler → Dispatch for selected platforms
+                               └──► Outbox::connection → pooled SQLite connection
 ```
 
 Development migration generation and PR checks use an isolated database:
@@ -109,7 +145,7 @@ database is independent of migration generation and verification.
 Shared types live in `meridian-store::types` and are re-exported from the crate root. This is a
 temporary dependency-layer placement; extraction to an independently versioned public
 `meridian-types` package shared with Meridian Cloud is planned. Persistence-specific types
-belong in the store. `Dispatch`, like `Ingest`, is a marker contract without database operations.
+belong in the store.
 
 TODO: Define and test recovery when an application rollback follows a successful database
 migration, including schema compatibility checks and restoration from a compatible backup.
@@ -156,8 +192,12 @@ The resident `agent` mode is the primary runtime; the other commands support set
 development. Command invocation semantics are not an architectural constraint.
 
 The local core remains platform-neutral and depends on the credential and platform
-contracts. Outbox coordination uses the store directly. Platform adapters depend
-on the store's ingestion contracts, with SQLite implementation details kept in the store.
+contracts. The engine uses the outbox directly and injects a pooled SQLite connection into
+concrete producers such as `SteamSource` for ad-hoc SQL. Platform adapters use concrete ingestion
+handles for their collected data and a shared batch lifecycle handler. The store owns the SQL
+for ingestion, batch lifecycle, and dispatch operations. Dispatch owns the local claim and
+acknowledgement transactions. Related batch writes join the transaction that changes delivery
+state. The cloud request runs between those transactions.
 Within the workspace, `meridian-store::types` declares the shared identifiers, supported-platform
 values, and versioned envelope types, and the crate root re-exports them for platform and local
 crates. The shared re-exported surface is `StudioId`, `PlatformGameId`, `Platform`,
@@ -175,10 +215,8 @@ Types are shared by meaning rather than by field similarity:
 | `StudioId`, `PlatformGameId` | Distinct shared string identifiers; studio and game identities are not interchangeable. |
 | `SecretString` | The credential crate re-exports the `secrecy` type; secret file fields and client arguments use that same type. |
 
-Shared types are defined once in `meridian-store`; the platform crate re-exports the discovery
-types and `Ingest` used by its public API. Callers can implement an injected ingestion handle
-without depending directly on the store. Local orchestration does not add another shared-type
-re-export surface or an unused direct store dependency. Both JSON file loaders return the same
+Shared types are defined once in `meridian-store`. The platform crate re-exports the discovery
+types and the store handles used by its public API. Both JSON file loaders return the same
 `meridian-utils::config_file::JsonFileError`; the credential crate re-exports it under that name
 so callers can handle load failures without importing the utility crate. Credential lookup itself
 returns a borrowed secret rather than an owned value or a file error.

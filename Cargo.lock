@@ -1178,8 +1178,10 @@ dependencies = [
  "bon",
  "meridian-credential-store",
  "meridian-platform",
+ "meridian-store",
  "thiserror",
  "tokio",
+ "tracing",
 ]
 
 [[package]]

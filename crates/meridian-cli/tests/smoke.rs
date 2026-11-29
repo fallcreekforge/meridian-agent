@@ -275,8 +275,7 @@ fn linux_config_defaults_use_absolute_xdg_config_home_or_home() {
       }
       let output = command.arg("status").output().unwrap();
       assert_database_path(&output, &config_directory.join("meridian.db"));
-      // Each case must find its own configuration, even after a fallback case
-      // ran.
+      // Remove the fixture so the next case tests its own configuration path.
       fs::remove_file(config_directory.join("config.json")).unwrap();
    }
 }

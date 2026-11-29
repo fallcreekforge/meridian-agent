@@ -1,28 +1,39 @@
 use async_trait::async_trait;
-use meridian_credential_store::CredentialStore;
 
 use super::SteamClient;
 use crate::{
-   Ingest,
+   BatchProcessHandler,
    Platform,
    Producer,
+   ProducerContext,
    ProducerError,
+   SteamIngest,
 };
 
-/// Connects a typed Steam client to the platform-neutral collection contract.
+/// A Steam platform source with an injected client and store handles.
 #[expect(dead_code)]
 pub struct SteamSource {
-   client: Box<dyn SteamClient>,
-   ingest: Box<dyn Ingest>,
+   client:          Box<dyn SteamClient>,
+   ingest:          SteamIngest,
+   batch_processes: BatchProcessHandler,
 }
 
 #[bon::bon]
 impl SteamSource {
-   /// Creates a source with a required client and ingestion handle.
+   /// Creates a source with a client, a Steam ingestion handle, and a shared
+   /// batch lifecycle handler.
    #[builder(start_fn = builder)]
    #[must_use]
-   pub fn new(client: Box<dyn SteamClient>, ingest: Box<dyn Ingest>) -> Self {
-      Self { client, ingest }
+   pub fn new(
+      client: Box<dyn SteamClient>,
+      ingest: SteamIngest,
+      batch_processes: BatchProcessHandler,
+   ) -> Self {
+      Self {
+         client,
+         ingest,
+         batch_processes,
+      }
    }
 }
 
@@ -32,7 +43,11 @@ impl Producer for SteamSource {
       Platform::Steam
    }
 
-   async fn poll(&self, _credentials: &dyn CredentialStore) -> Result<(), ProducerError> {
+   fn requires_ad_hoc_connection(&self) -> bool {
+      true
+   }
+
+   async fn poll(&self, _context: ProducerContext<'_>) -> Result<(), ProducerError> {
       todo!()
    }
 }

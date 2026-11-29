@@ -10,8 +10,10 @@ repository.workspace   = true
 bon.workspace                       = true
 meridian-credential-store.workspace = true
 meridian-platform.workspace         = true
+meridian-store.workspace            = true
 thiserror.workspace                 = true
 tokio.workspace                     = true
+tracing                             = { default-features = false, version = "0.1" }
 
 [dev-dependencies]
 async-trait.workspace = true

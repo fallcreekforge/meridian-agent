@@ -23,7 +23,7 @@ use self::config::{
 ///
 /// `meridian <COMMAND> [OPTIONS]`
 ///
-/// Supported commands are `status`, `sync`, and `agent`. Each command
+/// Subcommands are `status`, `sync`, and `agent`. Each command
 /// accepts `-c, --config <CONFIG>` to specify a configuration file.
 #[derive(Debug, Parser)]
 #[command(name = "meridian", version, about)]
@@ -39,12 +39,12 @@ enum Command {
       #[arg(short = 'c', long)]
       config: Option<PathBuf>,
    },
-   /// One-shot operation for querying and uploading data.
+   /// One-shot synchronization command.
    Sync {
       #[arg(short = 'c', long)]
       config: Option<PathBuf>,
    },
-   /// Agent mode. Self-scheduled querying and uploading functionality.
+   /// Background synchronization command.
    Agent {
       #[arg(short = 'c', long)]
       config: Option<PathBuf>,
@@ -52,7 +52,7 @@ enum Command {
 }
 
 fn main() -> ExitCode {
-   // Clap handles --version and -V before configuration is loaded.
+   // Version flags exit before configuration is loaded.
    let Some(cmd) = Cli::parse().command else {
       return ExitCode::SUCCESS;
    };
@@ -63,7 +63,6 @@ fn main() -> ExitCode {
       | &Command::Agent { ref config } => config,
    };
 
-   // Fallback to operating system defaults if not provided.
    let default_config_file_path = default_config_path();
 
    let Some(config_file_path) = config_file_path

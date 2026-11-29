@@ -6,7 +6,6 @@ pub struct SteamWebApiClient {
    pub http_client: Client,
 }
 
-// TODO: move http client to top level shared resource
 #[bon::bon]
 impl SteamWebApiClient {
    #[builder(start_fn = builder)]

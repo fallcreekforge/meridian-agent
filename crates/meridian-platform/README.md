@@ -7,14 +7,21 @@ Adapters consume the foundation types owned by `meridian-store`, keep credential
 studio-controlled infrastructure, and isolate concrete API behavior in platform-specific
 submodules.
 
-Each adapter owns its typed platform client and an injected `meridian-store::Ingest` handle.
-Local orchestration polls the platform-neutral `Producer` contract; the adapter coordinates
-collection and ingestion through the store boundary. Database queries and transaction mechanics
-belong in `meridian-store`. `SteamSource` establishes this ownership. Implementation status is
+Pass selected platforms and an open outbox to `create_sources` to build one producer per
+platform in order of first appearance. `SteamSource` receives a typed client, a concrete
+`SteamIngest` handle, and a shared `BatchProcessHandler`.
+Local orchestration supplies a `ProducerContext` to each `Producer::poll`. The context provides
+credentials and a borrowed SQLite connection when the producer requests ad-hoc SQL access.
+The adapter coordinates collection and ingestion. Reusable ingestion operations and their
+transactions belong in `meridian-store`.
+
+`MeridianSender` implements the `Sender` contract for delivery to Meridian Cloud. It receives
+an outbox dispatch handle and a Meridian client at construction. The caller supplies the
+Meridian Cloud credential through `SenderContext` for each flush. Implementation status is
 documented in [Architecture: Current state](../../ARCHITECTURE.md#current-state).
 The upstream API reference, Valve's response examples, and synthetic edge cases are in
 [`steam/README.md`](src/steam/README.md).
 
-`Platform`, `PlatformGame`, `PlatformGameId`, and `Ingest` are re-exported from `meridian-store`
-under their original names for callers of this crate's public API. These are the same types and
-trait, so callers do not need a direct store dependency just to use or implement them.
+`Platform`, `PlatformGame`, `PlatformGameId`, `SteamIngest`, `BatchProcessHandler`,
+`BatchProcessError`, and `Dispatch` are re-exported from `meridian-store` for callers of this
+crate's public API.

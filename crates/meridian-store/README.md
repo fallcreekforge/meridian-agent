@@ -9,9 +9,10 @@ persistence, platform adapters, and local orchestration. These types live in
 [Architecture: Current state](../../ARCHITECTURE.md#current-state) for shared-type placement
 and implementation status.
 
-Platform adapters receive ingestion handles through the `Ingest` contract and coordinate writes
-for their collected data. SQLite operations and atomic source-data, checkpoint, and outbox
-updates belong in this crate.
+Platform adapters receive concrete ingestion handles for their collected data.
+`Outbox::batch_process_handler` provides the shared batch lifecycle operations. Opening and
+closing a batch each commit in their own transaction. SQLite operations and atomic source-data,
+checkpoint, and outbox updates belong in this crate.
 
 Develop the schema declaratively. Released clients apply bundled migrations in version order.
 Post-release migrations are forward-only and non-destructive.

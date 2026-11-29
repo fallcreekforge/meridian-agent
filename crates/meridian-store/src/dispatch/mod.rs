@@ -1,22 +1,27 @@
 mod steam;
 
+use sqlx::SqlitePool;
+
 use crate::{
    Platform,
    dispatch::steam::SteamDispatcher,
 };
 
-pub trait Dispatch: Send + Sync {
-   // TODO: domain specific queries
-}
+/// The outbox's dispatch contract.
+///
+/// Store-backed dispatch operations use the outbox pool. A dispatch state
+/// change and any related batch records share the same transaction.
+pub trait Dispatch: Send + Sync {}
 
 pub struct CombinedDispatcher {
+   #[expect(dead_code)]
+   pool:       SqlitePool,
    #[expect(dead_code)]
    collectors: Vec<Box<dyn Dispatch>>,
 }
 
 impl CombinedDispatcher {
-   #[expect(dead_code)]
-   pub(crate) fn new(platforms: &[Platform]) -> Self {
+   pub(crate) fn new(pool: SqlitePool, platforms: &[Platform]) -> Self {
       let collectors = platforms
          .iter()
          .map(|platform| -> Box<dyn Dispatch> {
@@ -26,9 +31,8 @@ impl CombinedDispatcher {
          })
          .collect();
 
-      Self { collectors }
+      Self { pool, collectors }
    }
 }
 
-// TODO: enumerate dispatchers and aggregate results
 impl Dispatch for CombinedDispatcher {}

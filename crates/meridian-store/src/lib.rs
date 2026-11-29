@@ -4,11 +4,13 @@
 use std::path::Path;
 
 use sqlx::{
+   Sqlite,
    SqlitePool,
    migrate::{
       MigrateError,
       Migrator,
    },
+   pool::PoolConnection,
    sqlite::{
       SqliteConnectOptions,
       SqlitePoolOptions,
@@ -16,6 +18,7 @@ use sqlx::{
 };
 use thiserror::Error;
 
+mod batches;
 pub mod dispatch;
 pub mod ingest;
 mod migrations;
@@ -23,11 +26,13 @@ pub mod types;
 
 #[cfg(test)] mod database_tests;
 
-// TODO: `meridian-types` should be a seperate package
-// allowing for both `meridian-client` and `meridian-cloud` to share the same
-// domain type definitions.
+pub use batches::{
+   BatchProcessError,
+   BatchProcessHandler,
+};
 pub use dispatch::Dispatch;
-pub use ingest::Ingest;
+pub use ingest::steam::Ingestion as SteamIngest;
+pub use sqlx::SqliteConnection;
 pub use types::{
    GameV1,
    Platform,
@@ -38,19 +43,44 @@ pub use types::{
    SyncEnvelopeV1,
 };
 
-/// `Outbox` is responsible for schema migrations
-/// along with providing Ingestion and Dispatch handles.
+/// Owns the SQLite connection pool for local persistence.
 pub struct Outbox {
-   // combined_collector: CombinedCollector,
-   #[cfg_attr(not(test), expect(dead_code))]
    pool: SqlitePool,
 }
 
 impl Outbox {
-   /// Opens an existing SQLite database and applies its bundled pending
-   /// migrations.
+   /// Opens an existing SQLite database and applies pending bundled migrations.
    pub async fn open(path: impl AsRef<Path>) -> Result<Self, OutboxError> {
       Self::open_with_migrator(path.as_ref(), &migrations::BUNDLED).await
+   }
+
+   /// Creates a batch lifecycle handler backed by this outbox's pool.
+   #[must_use]
+   pub fn batch_process_handler(&self) -> BatchProcessHandler {
+      BatchProcessHandler::new(self.pool.clone())
+   }
+
+   /// Creates a Steam ingestion handler backed by this outbox's pool.
+   #[must_use]
+   pub fn steam_ingestion_handler(&self) -> SteamIngest {
+      SteamIngest::new(self.pool.clone())
+   }
+
+   /// Creates a dispatch handler for the supplied platforms.
+   #[must_use]
+   pub fn dispatch_handler(&self, platforms: &[Platform]) -> Box<dyn Dispatch> {
+      Box::new(dispatch::CombinedDispatcher::new(
+         self.pool.clone(),
+         platforms,
+      ))
+   }
+
+   /// Checks out a pooled connection for the engine to inject into a producer
+   /// that needs ad-hoc SQL queries.
+   ///
+   /// Dropping the connection returns it to the pool.
+   pub async fn connection(&self) -> Result<PoolConnection<Sqlite>, OutboxError> {
+      Ok(self.pool.acquire().await?)
    }
 
    async fn open_with_migrator(path: &Path, migrator: &Migrator) -> Result<Self, OutboxError> {
@@ -62,8 +92,6 @@ impl Outbox {
 
       Ok(Self { pool })
    }
-
-   // TODO: Dispatch/Ingestion Handles
 }
 
 #[derive(Debug, Error)]
