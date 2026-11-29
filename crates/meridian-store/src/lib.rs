@@ -49,9 +49,10 @@ pub struct Outbox {
 }
 
 impl Outbox {
-   /// Opens an existing SQLite database and applies pending bundled migrations.
+   /// Opens an existing SQLite database, applies pending bundled migrations,
+   /// and seeds required lookup rows.
    pub async fn open(path: impl AsRef<Path>) -> Result<Self, OutboxError> {
-      Self::open_with_migrator(path.as_ref(), &migrations::BUNDLED).await
+      Self::open_with_migrator(path.as_ref(), &migrations::BUNDLED, migrations::SEEDS).await
    }
 
    /// Creates a batch lifecycle handler backed by this outbox's pool.
@@ -83,8 +84,12 @@ impl Outbox {
       Ok(self.pool.acquire().await?)
    }
 
-   async fn open_with_migrator(path: &Path, migrator: &Migrator) -> Result<Self, OutboxError> {
-      migrations::apply(path, migrator).await?;
+   async fn open_with_migrator(
+      path: &Path,
+      migrator: &Migrator,
+      seeds: &'static str,
+   ) -> Result<Self, OutboxError> {
+      migrations::apply(path, migrator, seeds).await?;
       let options = SqliteConnectOptions::new()
          .filename(path)
          .foreign_keys(true);

@@ -46,11 +46,11 @@ check:
 
 # Build the Linux release package.
 build:
-   nix build .#meridian-client
+   nix build .#meridian-agent
 
 # Cross-compile the Windows x86-64 GNU release package.
 build-windows:
-   nix build .#meridian-client-windows-x86_64
+   nix build .#meridian-agent-windows-x86_64
 
 # Validate a schema in memory and reject foreign-key violations.
 db-schema-check $schema_path="crates/meridian-store/schema.sql":

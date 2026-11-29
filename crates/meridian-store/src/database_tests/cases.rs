@@ -101,7 +101,7 @@ async fn rollback_after_a_constraint_failure_leaves_no_partial_rows() {
       "SELECT (SELECT count(*) FROM test_parent),
               (SELECT count(*) FROM test_child),
               (SELECT count(*) FROM mer_batch_process),
-              (SELECT count(*) FROM mer_batch_process_status)",
+              (SELECT count(*) FROM mer_batch_process_type)",
    )
    .fetch_one(&outbox.pool)
    .await
@@ -177,7 +177,7 @@ async fn batches_open_and_close_independently() {
 }
 
 #[tokio::test]
-async fn failed_open_rolls_back_batch_and_lookup_records() {
+async fn failed_open_rolls_back_batch_and_process_type() {
    let database = TestDatabase::new();
    let outbox = database.open().await;
    let batches = outbox.batch_process_handler();
@@ -193,17 +193,15 @@ async fn failed_open_rolls_back_batch_and_lookup_records() {
       .open_batch_process(Platform::Steam, "synthetic collection")
       .await;
    assert!(matches!(result, Err(BatchProcessError::Sqlx(_))));
-   let counts: (i64, i64, i64, i64) = sqlx::query_as(
+   let counts: (i64, i64) = sqlx::query_as(
       "SELECT
           (SELECT COUNT(*) FROM mer_batch_process),
-          (SELECT COUNT(*) FROM mer_platform),
-          (SELECT COUNT(*) FROM mer_batch_process_type),
-          (SELECT COUNT(*) FROM mer_batch_process_status)",
+          (SELECT COUNT(*) FROM mer_batch_process_type)",
    )
    .fetch_one(&outbox.pool)
    .await
    .unwrap();
-   assert_eq!(counts, (0, 0, 0, 0));
+   assert_eq!(counts, (0, 0));
    outbox.pool.close().await;
 }
 
@@ -228,9 +226,8 @@ async fn failed_close_leaves_the_batch_open() {
       batches.close_batch_process(id).await,
       Err(BatchProcessError::Sqlx(_))
    ));
-   let state: (Option<String>, String, i64) = sqlx::query_as(
-      "SELECT b.process_end, s.name,
-              (SELECT COUNT(*) FROM mer_batch_process_status WHERE name = 'closed')
+   let state: (Option<String>, String) = sqlx::query_as(
+      "SELECT b.process_end, s.name
        FROM mer_batch_process AS b
        JOIN mer_batch_process_status AS s USING (batch_process_status_id)
        WHERE b.batch_process_id = ?1",
@@ -239,6 +236,6 @@ async fn failed_close_leaves_the_batch_open() {
    .fetch_one(&outbox.pool)
    .await
    .unwrap();
-   assert_eq!(state, (None, String::from("open"), 0));
+   assert_eq!(state, (None, String::from("open")));
    outbox.pool.close().await;
 }

@@ -27,7 +27,7 @@ impl BatchProcessHandler {
    }
 
    /// Records the start of a batch for a platform and returns its database ID.
-   /// The batch and its lookup records commit together.
+   /// The batch and any new process type commit together.
    pub async fn open_batch_process(
       &self,
       platform: Platform,
@@ -66,15 +66,14 @@ pub(crate) async fn open_in_transaction(
    let platform_name = match platform {
       Platform::Steam => "steam",
    };
-   // The lookup inserts rely on SQLite serializing writers because names have
-   // no unique constraints.
-   sqlx::query(
-      "INSERT INTO mer_platform (name)
-       SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM mer_platform WHERE name = ?1)",
+   let platform_id: i64 = sqlx::query_scalar(
+      "SELECT platform_id FROM mer_platform WHERE name = ?1 ORDER BY platform_id LIMIT 1",
    )
    .bind(platform_name)
-   .execute(&mut **transaction)
+   .fetch_one(&mut **transaction)
    .await?;
+   // SQLite serializes writers because process type names have no unique
+   // constraint.
    sqlx::query(
       "INSERT INTO mer_batch_process_type (name)
        SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM mer_batch_process_type WHERE name = ?1)",
@@ -90,13 +89,13 @@ pub(crate) async fn open_in_transaction(
           CURRENT_TIMESTAMP,
           (SELECT MIN(batch_process_type_id) FROM mer_batch_process_type WHERE name = ?1),
           ?2,
-          (SELECT MIN(platform_id) FROM mer_platform WHERE name = ?3)
+          ?3
        )
        RETURNING batch_process_id",
    )
    .bind(process_type)
    .bind(status_id)
-   .bind(platform_name)
+   .bind(platform_id)
    .fetch_one(&mut **transaction)
    .await
    .map_err(BatchProcessError::from)
@@ -125,13 +124,6 @@ pub(crate) async fn close_in_transaction(
 }
 
 async fn batch_status(connection: &mut SqliteConnection, name: &str) -> Result<i64, sqlx::Error> {
-   sqlx::query(
-      "INSERT INTO mer_batch_process_status (name)
-       SELECT ?1 WHERE NOT EXISTS (SELECT 1 FROM mer_batch_process_status WHERE name = ?1)",
-   )
-   .bind(name)
-   .execute(&mut *connection)
-   .await?;
    sqlx::query_scalar(
       "SELECT batch_process_status_id FROM mer_batch_process_status
        WHERE name = ?1 ORDER BY batch_process_status_id LIMIT 1",

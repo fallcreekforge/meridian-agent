@@ -1,6 +1,6 @@
 # meridian-store
 
-Provides Meridian Client's local SQLite persistence with SQLx. This crate owns database access,
+Provides Meridian Agent's local SQLite persistence with SQLx. This crate owns database access,
 schema migrations, transactions, persisted records, query projections, and the transactional
 outbox consumed by local orchestration. It also declares the platform-neutral identifiers,
 supported-platform values, and versioned envelope types shared by
@@ -47,18 +47,21 @@ These helpers operate on a development database and do not generate versioned mi
 They do not maintain SQLx migration history. Use these databases for schema experimentation;
 use a separate, existing empty SQLite file to exercise runtime migration startup.
 
-`Outbox::open` applies the embedded SQL migrations before opening its connection pool. The
-migrator creates `_sqlx_migrations` automatically and records applied versions and SQL checksums;
-ordinary SQLx connections do not create that table. Keep it out of `schema.sql`. The adjacent
-checksum file used by development tooling is ignored by SQLx.
+`Outbox::open` applies embedded schema migrations and runs [`seeds.sql`](seeds.sql) before
+opening its connection pool. Put required lookup rows in the seed script. It runs after
+pending migrations, inserts missing rows by stable name, and preserves existing IDs.
+
+The migrator creates `_sqlx_migrations` automatically and records applied versions and SQL
+checksums. Ordinary SQLx connections do not create that table. Keep it out of `schema.sql`.
+The adjacent checksum file used by development tooling is ignored by SQLx.
 
 Startup rejects a populated database without SQLx migration history rather than inferring which
-migrations have run. It also rejects missing or modified applied migrations. Pending migrations
-and their history records commit in one transaction. A dedicated migration connection disables
+migrations have run. It also rejects missing or modified applied migrations. Pending migrations,
+seeds, and migration history commit in one transaction. A dedicated migration connection disables
 foreign-key enforcement for table rebuilds, checks referential integrity before committing, and
-closes before the runtime pool enables enforcement. Migration errors roll back the pending batch;
-scripts that opt out of transactions are rejected. Back up runtime databases before upgrades:
-transaction rollback does not provide downgrade migrations or undo a successful data change.
+closes before the runtime pool enables enforcement. Migration or seed errors roll back the pending
+work. Scripts that opt out of transactions are rejected. Back up runtime databases before upgrades
+so you can recover the prior state after an upgrade commits.
 
 Automatic reversal of committed migrations is unsupported. Recovery work is tracked in
 [Architecture: Current state](../../ARCHITECTURE.md#current-state).

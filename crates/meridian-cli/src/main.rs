@@ -17,7 +17,7 @@ use self::config::{
 };
 
 #[expect(clippy::doc_paragraphs_missing_punctuation)]
-/// Meridian Client commands.
+/// Meridian Agent commands.
 ///
 /// # Usage
 ///

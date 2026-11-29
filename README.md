@@ -1,9 +1,9 @@
-# Meridian Client
+# Meridian Agent
 
-Meridian is a Fall Creek Forge product for game studios. Meridian Client is its
+Meridian is a Fall Creek Forge product for game studios. Meridian Agent is its
 open-source software for studio-controlled infrastructure.
 
-Meridian Client is the customer-controlled runtime responsible for keeping platform credentials in
+Meridian Agent is the customer-controlled runtime responsible for keeping platform credentials in
 studio infrastructure, collecting and normalizing platform data, persisting local operational
 state, and delivering an explicit, auditable payload to Meridian Cloud. Its `agent` command is the
 background runtime entry point; other commands support setup, operation, and development.
@@ -22,7 +22,7 @@ Nix owns package builds. Build or run the native Linux binary with:
 
 ```nu
 just build
-nix run .#meridian-client -- --version
+nix run .#meridian-agent -- --version
 ```
 
 ## Continuous integration

@@ -1,6 +1,6 @@
 # Architecture
 
-Meridian Client is the public, customer-controlled half of Meridian. Proprietary Meridian Cloud
+Meridian Agent is the public, customer-controlled half of Meridian. Proprietary Meridian Cloud
 code remains outside this repository.
 
 ## Diagram maintenance
@@ -100,8 +100,9 @@ SenderContext (Meridian Cloud credential) ──► MeridianSender::flush
 
 The database opener treats its argument as an existing filesystem path, preserving filename
 characters rather than interpreting them as URL syntax. Pooled connections enforce foreign keys.
-Before creating the pool, `Outbox::open` applies embedded SQL migrations on a dedicated connection.
-Pending migrations and SQLx history commit atomically after a foreign-key integrity check.
+Before creating the pool, `Outbox::open` applies embedded SQL migrations on a dedicated connection,
+then inserts missing lookup rows from `seeds.sql`. The seed script preserves existing lookup IDs.
+Pending migrations, seed rows, and SQLx history commit together after a foreign-key integrity check.
 Populated databases without SQLx migration history are rejected.
 The outbox provides owned batch lifecycle, platform ingestion, and dispatch handles backed by
 the pool and exposes connection checkout for the engine.
@@ -110,6 +111,8 @@ the pool and exposes connection checkout for the engine.
 existing filesystem Path ──► dedicated migration connection (foreign keys disabled)
                                          │
 embedded migrations ──────► transaction: apply SQL + record SQLx history
+                                         │
+embedded seeds.sql ─────────► insert missing lookup rows
                                          │
                               check foreign keys and commit
                                          │
@@ -185,7 +188,7 @@ CredentialStore ──► typed platform adapter
 The shared-type dependency is separate from both product repositories:
 
 ```text
-Meridian Client ──────────► meridian-types ◄────────── Meridian Cloud
+Meridian Agent ───────────► meridian-types ◄────────── Meridian Cloud
 ```
 
 The resident `agent` mode is the primary runtime; the other commands support setup, operation, and
@@ -221,7 +224,7 @@ types and the store handles used by its public API. Both JSON file loaders retur
 so callers can handle load failures without importing the utility crate. Credential lookup itself
 returns a borrowed secret rather than an owned value or a file error.
 
-An independently versioned public `meridian-types` package sits outside both `meridian-client`
+An independently versioned public `meridian-types` package sits outside both `meridian-agent`
 and `meridian-cloud`. Both products consume it directly; database rows, query projections, and
 other persistence-specific types belong in `meridian-store`.
 

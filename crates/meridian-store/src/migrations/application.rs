@@ -10,8 +10,13 @@ use sqlx::{
 use crate::OutboxError;
 
 pub(crate) static BUNDLED: Migrator = sqlx::migrate!("./migrations");
+pub(crate) const SEEDS: &str = include_str!("../../seeds.sql");
 
-pub(crate) async fn apply(path: &Path, migrator: &Migrator) -> Result<(), OutboxError> {
+pub(crate) async fn apply(
+   path: &Path,
+   migrator: &Migrator,
+   seeds: &'static str,
+) -> Result<(), OutboxError> {
    for migration in migrator.iter() {
       if migration.no_tx && !migration.migration_type.is_down_migration() {
          return Err(OutboxError::NonTransactionalMigration(migration.version));
@@ -24,7 +29,7 @@ pub(crate) async fn apply(path: &Path, migrator: &Migrator) -> Result<(), Outbox
       .filename(path)
       .foreign_keys(false);
    let mut connection = SqliteConnection::connect_with(&options).await?;
-   let result = apply_transaction(&mut connection, migrator).await;
+   let result = apply_transaction(&mut connection, migrator, seeds).await;
    let closed = connection.close().await;
    result?;
    closed?;
@@ -34,6 +39,7 @@ pub(crate) async fn apply(path: &Path, migrator: &Migrator) -> Result<(), Outbox
 async fn apply_transaction(
    connection: &mut SqliteConnection,
    migrator: &Migrator,
+   seeds: &'static str,
 ) -> Result<(), OutboxError> {
    let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
    let unversioned: bool = sqlx::query_scalar(
@@ -52,6 +58,9 @@ async fn apply_transaction(
    }
 
    migrator.run(&mut *transaction).await?;
+   if !seeds.is_empty() {
+      sqlx::raw_sql(seeds).execute(&mut *transaction).await?;
+   }
    if sqlx::query("PRAGMA foreign_key_check")
       .fetch_optional(&mut *transaction)
       .await?

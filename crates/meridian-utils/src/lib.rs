@@ -1,3 +1,3 @@
-//! Shared utilities for Meridian Client.
+//! Shared utilities for Meridian Agent.
 
 pub mod config_file;

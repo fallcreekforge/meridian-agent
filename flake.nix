@@ -1,5 +1,5 @@
 {
-  description = "Meridian Client builds and development environment";
+  description = "Meridian Agent builds and development environment";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
@@ -116,13 +116,13 @@
           ];
         };
 
-      meridianClient =
+      meridianAgent =
         let
           pkgs = pkgsFor ciSystem;
           rustPlatform = rustPlatformFor ciSystem;
         in
         rustPlatform.buildRustPackage {
-          pname = "meridian-client";
+          pname = "meridian-agent";
           inherit version;
 
           src = rustSource;
@@ -141,14 +141,14 @@
           strictDeps = true;
 
           meta = {
-            description = "Customer-controlled Meridian Client runtime";
-            homepage = "https://github.com/fallcreekforge/meridian-client";
+            description = "Customer-controlled Meridian Agent runtime";
+            homepage = "https://github.com/fallcreekforge/meridian-agent";
             license = pkgs.lib.licenses.asl20;
             mainProgram = "meridian";
           };
         };
 
-      meridianClientWindowsX86_64 =
+      meridianAgentWindowsX86_64 =
         let
           crossPkgs = import nixpkgs {
             localSystem = ciSystem;
@@ -168,7 +168,7 @@
           };
         in
         rustPlatform.buildRustPackage {
-          pname = "meridian-client-windows";
+          pname = "meridian-agent-windows";
           inherit version;
 
           src = rustSource;
@@ -181,8 +181,8 @@
           strictDeps = true;
 
           meta = {
-            description = "Windows x86-64 GNU portability build for Meridian Client";
-            homepage = "https://github.com/fallcreekforge/meridian-client";
+            description = "Windows x86-64 GNU portability build for Meridian Agent";
+            homepage = "https://github.com/fallcreekforge/meridian-agent";
             license = crossPkgs.lib.licenses.asl20;
             mainProgram = "meridian";
           };
@@ -197,7 +197,7 @@
           hooks = hooksFor ciSystem;
         in
         pkgs.stdenv.mkDerivation {
-          pname = "meridian-client-repository-quality";
+          pname = "meridian-agent-repository-quality";
           inherit version;
 
           src = ./.;
@@ -238,20 +238,23 @@
     in
     {
       packages.${ciSystem} = {
-        default = meridianClient;
-        meridian-client = meridianClient;
-        meridian-client-windows-x86_64 = meridianClientWindowsX86_64;
+        default = meridianAgent;
+        meridian-agent = meridianAgent;
+        meridian-agent-windows-x86_64 = meridianAgentWindowsX86_64;
+        # Compatibility aliases for existing package selectors.
+        meridian-client = meridianAgent;
+        meridian-client-windows-x86_64 = meridianAgentWindowsX86_64;
       };
 
       checks.${ciSystem} = {
-        meridian-client = meridianClient;
+        meridian-agent = meridianAgent;
         repository-quality = repositoryQuality;
-        meridian-client-windows-x86_64 = meridianClientWindowsX86_64;
+        meridian-agent-windows-x86_64 = meridianAgentWindowsX86_64;
         migration-workflow =
           let
             pkgs = pkgsFor ciSystem;
           in
-          pkgs.runCommand "meridian-client-migration-workflow"
+          pkgs.runCommand "meridian-agent-migration-workflow"
             {
               nativeBuildInputs = [
                 pkgs.atlas

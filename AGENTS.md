@@ -1,7 +1,7 @@
 # Repository instructions
 
 - Use Nushell; `nix develop` starts the pinned environment.
-- Meridian is the product; this repository implements Meridian Client.
+- Meridian is the product; this repository implements Meridian Agent.
 - Make the smallest coherent change and avoid speculative dependencies or abstractions.
 - Add `#[must_use]` only when Clippy requests it; do not add it routinely to constructors or accessors.
 - Prefer upstream examples in API documentation; reserve synthetic examples for clearly labeled edge cases.

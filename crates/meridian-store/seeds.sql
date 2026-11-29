@@ -1,0 +1,22 @@
+-- Required lookup rows. Match by name to preserve existing IDs.
+
+INSERT INTO mer_platform (name)
+SELECT 'steam'
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM mer_platform
+    WHERE name = 'steam'
+);
+
+WITH batch_statuses (name) AS (
+    VALUES ('open'), ('closed')
+)
+
+INSERT INTO mer_batch_process_status (name)
+SELECT batch_statuses.name
+FROM batch_statuses
+WHERE NOT EXISTS (
+    SELECT 1
+    FROM mer_batch_process_status
+    WHERE mer_batch_process_status.name = batch_statuses.name
+);
