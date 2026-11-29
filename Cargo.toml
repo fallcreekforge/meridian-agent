@@ -2,9 +2,9 @@
 members = [
   "crates/meridian-cli",
   "crates/meridian-credential-store",
-  "crates/meridian-local",
   "crates/meridian-platform",
   "crates/meridian-store",
+  "crates/meridian-sync",
   "crates/meridian-utils",
 ]
 resolver = "3"

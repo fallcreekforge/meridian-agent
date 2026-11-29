@@ -1,5 +1,5 @@
 [package]
-name                   = "meridian-local"
+name                   = "meridian-sync"
 version.workspace      = true
 edition.workspace      = true
 rust-version.workspace = true

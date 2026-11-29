@@ -18,7 +18,7 @@ meridian-cli ──────────────► meridian-platform
        ├───────────────────► meridian-credential-store
        └───────────────────► meridian-utils
 
-meridian-local ────────────► meridian-credential-store
+meridian-sync ─────────────► meridian-credential-store
        ├───────────────────► meridian-platform
        └───────────────────► meridian-store (Outbox)
 

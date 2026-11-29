@@ -1,4 +1,4 @@
-# meridian-local
+# meridian-sync
 
 Owns reusable customer-side synchronization orchestration.
 

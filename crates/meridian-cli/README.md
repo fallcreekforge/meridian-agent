@@ -3,7 +3,7 @@
 Builds the `meridian` command-line interface.
 
 The crate owns command parsing and presentation. `agent` is the background runtime entry point;
-operator and development commands use the same reusable behavior from `meridian-local`.
+operator and development commands use the same reusable behavior from `meridian-sync`.
 
 Pass `--config /path/to/config.json` to select a JSON configuration file. See
 [`sample/config.json`](../../sample/config.json) for an example. Each entry in `games` has a
