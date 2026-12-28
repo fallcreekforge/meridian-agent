@@ -5,6 +5,10 @@ use std::{
       Future,
       pending,
    },
+   path::{
+      Path,
+      PathBuf,
+   },
    sync::Arc,
    time::Duration,
 };
@@ -54,6 +58,29 @@ pub struct SyncEngine {
 
 #[bon::bon]
 impl SyncEngine {
+   /// Opens the database, then constructs the producers and sender.
+   pub async fn open(
+      database_path: &Path,
+      credential_store: Arc<dyn CredentialStore>,
+      create_producers: impl FnOnce() -> Result<Vec<Box<dyn Producer>>, ProducerError>,
+      create_sender: impl FnOnce() -> Box<dyn Sender>,
+   ) -> Result<Self, SyncEngineStartupError> {
+      let outbox = Outbox::open_or_create(database_path)
+         .await
+         .map_err(|source| {
+            SyncEngineStartupError::Database {
+               path: database_path.to_path_buf(),
+               source,
+            }
+         })?;
+      Ok(Self::builder()
+         .credential_store(credential_store)
+         .outbox(outbox)
+         .producers(create_producers()?)
+         .sender(create_sender())
+         .build())
+   }
+
    /// Creates an engine with a credential store, an outbox, producers, and a
    /// sender.
    #[builder(start_fn = builder)]
@@ -203,6 +230,18 @@ async fn run_sender(
 }
 
 #[derive(Debug, Error)]
+pub enum SyncEngineStartupError {
+   #[error("Could not open database {path}: {source}")]
+   Database {
+      path:   PathBuf,
+      #[source]
+      source: OutboxError,
+   },
+   #[error("Could not create sources: {0}")]
+   Sources(#[from] ProducerError),
+}
+
+#[derive(Debug, Error)]
 pub enum SyncEngineError {
    #[error("The producer poll interval and sender retry delay must both be positive.")]
    InvalidInterval,
@@ -219,6 +258,7 @@ pub enum SyncEngineError {
 #[cfg(test)]
 mod tests {
    use std::{
+      cell::Cell,
       env,
       fs,
       future::pending,
@@ -238,13 +278,15 @@ mod tests {
       SecretString,
    };
    use meridian_platform::{
-      BatchProcessHandler,
-      Platform,
       Sender,
       SenderContext,
       SenderError,
-      SteamError,
       create_sources,
+      steam::SteamError,
+   };
+   use meridian_store::{
+      BatchProcessHandler,
+      Platform,
    };
    use tokio::{
       sync::{
@@ -372,28 +414,56 @@ mod tests {
       }
    }
 
-   async fn test_outbox() -> (PathBuf, Outbox) {
+   fn test_database_path() -> PathBuf {
       static NEXT_DATABASE: AtomicUsize = AtomicUsize::new(0);
-      let path = env::temp_dir().join(format!(
+      env::temp_dir().join(format!(
          "meridian-engine-{}-{}.db",
          process::id(),
          NEXT_DATABASE.fetch_add(1, Ordering::Relaxed)
-      ));
+      ))
+   }
+
+   async fn test_outbox() -> (PathBuf, Outbox) {
+      let path = test_database_path();
       fs::File::create_new(&path).unwrap();
       let outbox = Outbox::open(&path).await.unwrap();
       (path, outbox)
    }
 
    #[tokio::test]
-   async fn source_factory_rejects_unavailable_steam_collection() {
-      let (path, outbox) = test_outbox().await;
-      assert!(create_sources([], &outbox).unwrap().is_empty());
+   async fn opens_the_database_before_creating_producers_and_sender() {
+      let path = test_database_path();
+      let producers_created = Cell::new(false);
+      let (flushes, _attempts) = mpsc::unbounded_channel();
+      let engine = SyncEngine::open(
+         &path,
+         Arc::new(TestCredentials(SecretString::from("SYNTHETIC"))),
+         || {
+            assert!(fs::metadata(&path).unwrap().len() > 0);
+            producers_created.set(true);
+            Ok(Vec::new())
+         },
+         || {
+            assert!(producers_created.get());
+            Box::new(TestSender {
+               flushes,
+               fail_once: AtomicBool::new(false),
+            })
+         },
+      )
+      .await
+      .unwrap();
+      drop(engine);
+      let _ = fs::remove_file(path);
+   }
+
+   #[test]
+   fn source_factory_rejects_unavailable_steam_collection() {
+      assert!(create_sources([]).unwrap().is_empty());
       assert!(matches!(
-         create_sources([Platform::Steam], &outbox),
+         create_sources([Platform::Steam]),
          Err(ProducerError::Steam(SteamError::CollectionUnavailable))
       ));
-      drop(outbox);
-      let _ = fs::remove_file(path);
    }
 
    #[tokio::test]

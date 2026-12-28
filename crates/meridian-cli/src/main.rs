@@ -1,10 +1,4 @@
-#[cfg(unix)]
-use std::os::unix::fs::{
-   OpenOptionsExt as _,
-   PermissionsExt as _,
-};
 use std::{
-   fs,
    io,
    path::{
       Path,
@@ -20,12 +14,9 @@ use clap::{
 };
 use meridian_credential_store::FileCredentialStore;
 use meridian_platform::{
-   Dispatch,
-   MeridianClient,
-   MeridianSender,
    create_sources,
+   meridian_cloud::create_sender,
 };
-use meridian_store::Outbox;
 use meridian_sync::SyncEngine;
 use meridian_utils::config_file::load_json_file;
 use tokio::{
@@ -121,41 +112,20 @@ fn run_command(cmd: &Command) -> Result<(), String> {
    }
 }
 
-struct UnavailableMeridianClient;
-
-impl MeridianClient for UnavailableMeridianClient {}
-
 async fn run_agent(
    database_path: &Path,
    games: &[GameConfig],
    credential_store: FileCredentialStore,
 ) -> Result<(), String> {
-   prepare_database(database_path).map_err(|error| {
-      format!(
-         "Could not prepare database {}: {error}.",
-         database_path.display()
-      )
-   })?;
-   let outbox = Outbox::open(database_path).await.map_err(|error| {
-      format!(
-         "Could not open database {}: {error}",
-         database_path.display()
-      )
-   })?;
-
    let selected_platforms = games.iter().flat_map(|game| game.platforms.iter().copied());
-   let producers = create_sources(selected_platforms, &outbox)
-      .map_err(|error| format!("Could not create sources: {error}"))?;
-   let sender = MeridianSender::builder()
-      .client(Box::new(UnavailableMeridianClient))
-      .dispatch(Dispatch)
-      .build();
-   let engine = SyncEngine::builder()
-      .credential_store(Arc::new(credential_store))
-      .outbox(outbox)
-      .producers(producers)
-      .sender(Box::new(sender))
-      .build();
+   let engine = SyncEngine::open(
+      database_path,
+      Arc::new(credential_store),
+      || create_sources(selected_platforms),
+      create_sender,
+   )
+   .await
+   .map_err(|error| error.to_string())?;
 
    let mut shutdown = Ok(());
    let result = engine
@@ -163,27 +133,6 @@ async fn run_agent(
       .await;
    shutdown.map_err(|error| format!("Could not listen for a shutdown signal: {error}."))?;
    result.map_err(|error| format!("Agent failed: {error}"))
-}
-
-fn prepare_database(path: &Path) -> io::Result<()> {
-   if let Some(parent) = path.parent() {
-      fs::create_dir_all(parent)?;
-   }
-   let mut options = fs::File::options();
-   options.write(true).create(true).truncate(false);
-   #[cfg(unix)]
-   {
-      let database = options.mode(0o600).open(path)?;
-      if database.metadata()?.permissions().mode() & 0o077 != 0 {
-         return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "database permissions must deny access to group and others (use chmod 600)",
-         ));
-      }
-   }
-   #[cfg(not(unix))]
-   options.open(path)?;
-   Ok(())
 }
 
 async fn wait_for_shutdown() -> io::Result<()> {

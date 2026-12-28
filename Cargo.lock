@@ -1162,7 +1162,6 @@ dependencies = [
  "clap",
  "meridian-credential-store",
  "meridian-platform",
- "meridian-store",
  "meridian-sync",
  "meridian-utils",
  "serde",

@@ -16,7 +16,6 @@ Arrows below are normal workspace dependencies.
 ```text
 meridian-cli ──────────────► meridian-platform
        ├───────────────────► meridian-credential-store
-       ├───────────────────► meridian-store (Outbox)
        ├───────────────────► meridian-sync (SyncEngine)
        └───────────────────► meridian-utils
 
@@ -59,9 +58,10 @@ status report ───────────► stdout
 The non-secret configuration lists games by name with explicit platforms per game.
 The CLI's `status` command validates configuration and credential loading and reports the
 resolved database path without opening the database, constructing a runtime, or contacting platforms.
-`agent` creates the configured database file if needed and checks its permissions on Unix before
-opening the outbox. If source creation succeeds, it starts `SyncEngine` with the loaded
-credentials, producers, and a sender.
+`agent` loads the configured file credential store and passes it to `SyncEngine::open` with the
+resolved database path and factories for the producers and sender. The engine opens the outbox through
+`Outbox::open_or_create`, which creates the file if needed and checks its permissions on Unix.
+After the outbox opens, the engine invokes the producer factory followed by the sender factory.
 Ctrl+C requests shutdown, as does SIGTERM on Unix. Name-to-ID resolution and collection
 filtering remain planned.
 
@@ -77,9 +77,10 @@ that are still running at the deadline.
 
 `ProducerContext` carries credentials and lets the producer check out a connection for ad-hoc
 SQL or begin a write transaction from the engine's outbox. The engine passes the context at
-the start of each poll. `SteamSource` owns an injected `SteamClient`, `SteamIngest`, and
-`BatchProcessHandler`. Batch operations, ad-hoc SQL, and `SteamIngest::enqueue_message` can share
-the caller's transaction. Closing requires an open status and a missing end time.
+the start of each poll. The context encapsulates the outbox reference. `SteamSource` owns an
+injected `SteamClient`, `SteamIngest`, and `BatchProcessHandler`. Batch operations, ad-hoc SQL,
+and `SteamIngest::enqueue_message` can share the caller's transaction. Closing requires an open
+status and a missing end time.
 `SteamClient` is a marker contract.
 `SteamSource::poll` returns the typed unavailable error. Writes for collected data and dispatch
 database operations remain planned.
@@ -87,11 +88,13 @@ The Steam API reference describes upstream contracts and collection design requi
 the client does not implement those requests or collection behavior.
 
 ```text
-agent ──► credentials + prepare database ──► open Outbox
-   ├──► configured platforms + Outbox ──► create_sources
-   │                                         ├──► empty producer list (empty selection)
-   │                                         └──► collection unavailable (Steam)
-   └──► on successful source creation: SyncEngine (producers + MeridianSender)
+agent ──► load FileCredentialStore and select worker factories
+   └──► SyncEngine::open (database path, credential store, producer factory, sender factory)
+          ├──► Outbox::open_or_create (prepare file and initialize or verify schema)
+          ├──► producer factory (create_sources from configured platforms)
+          │      ├──► empty producer list (empty selection)
+          │      └──► collection unavailable (Steam)
+          └──► sender factory (meridian_cloud::create_sender) after successful source creation
 
 SyncEngine
   ├──► shutdown signal ──► stop recurring work ──► cancel workers still running at deadline
@@ -106,11 +109,11 @@ SyncEngine
 ```
 
 `MeridianSender` is the customer-side `Sender` adapter for Meridian Cloud. It owns an injected
-`Dispatch` handle and a `MeridianClient` marker. The engine supplies `SenderContext` for each
-flush, with the Meridian Cloud credential and on-demand write transactions from the shared
-outbox. `Dispatch` is independent of the pool. `MeridianSender::flush` returns a
-dispatch-unavailable error.
-The CLI supplies a placeholder implementation of the client marker.
+`Dispatch` handle and a `MeridianClient` marker. For each flush, the engine supplies a
+`SenderContext` with the Meridian Cloud credential and a `begin_write()` method backed by
+the engine's outbox. The context encapsulates the outbox reference. `Dispatch` is independent
+of the pool. `MeridianSender::flush` returns a dispatch-unavailable error.
+The Cloud sender factory supplies a placeholder implementation of the client marker.
 The local store binds a database to one studio and agent through `Outbox::register_agent`.
 `SteamIngest::enqueue_message` queries the Steam games represented in the batch's sales rows
 and projects their IDs and names into the V1 envelope. It includes the registered studio and
@@ -126,7 +129,7 @@ SenderContext ──► MeridianSender::flush
 MeridianSender ──► Dispatch handle + MeridianClient marker
 ```
 
-The database opener treats its argument as an existing filesystem path, preserving filename
+`Outbox::open` treats its argument as an existing filesystem path, preserving filename
 characters rather than interpreting them as URL syntax. Pooled connections enforce foreign keys.
 Before creating the pool, `Outbox::open` initializes an empty file from the embedded `schema.sql`
 and `seeds.sql`. The schema, its SQLx checksum, and seed rows commit in one transaction after a
@@ -162,10 +165,10 @@ isolated SQLite database and requires the migrations directory to be empty. The 
 variable `DATABASE_MIGRATION_REPLAY` selects migration replay when set to `true`. Synthetic
 fixtures exercise baseline generation and replay independently of the application's schema.
 
-Shared types live in `meridian-store::types` and are re-exported from the crate root. This is a
-temporary dependency-layer placement; extraction to an independently versioned public
-`meridian-types` package shared with Meridian Cloud is planned. Persistence-specific types
-belong in the store.
+Shared types live in `meridian-store::types` and are re-exported from the crate root.
+`meridian-platform` also re-exports `Platform` for callers selecting platforms, including the CLI.
+The [shared type inventory](MERIDIAN_TYPES.md) tracks the definitions and import sites for the
+independently versioned public `meridian-types` package shared with Meridian Cloud.
 
 TODO: Define and test recovery when an application rollback follows a successful database
 migration, including schema compatibility checks and restoration from a compatible backup.
@@ -240,8 +243,8 @@ Types are shared by meaning rather than by field similarity:
 | `MessageId` | UUID identifying a persisted envelope across delivery attempts. |
 | `SecretString` | The credential crate re-exports the `secrecy` type; secret file fields and client arguments use that same type. |
 
-Shared types are defined once in `meridian-store`. The platform crate re-exports the discovery
-types and the store handles used by its public API. Both JSON file loaders return the same
+Platform adapters and local orchestration import persistence handles from `meridian-store`.
+Both JSON file loaders return the same
 `meridian-utils::config_file::JsonFileError`; the credential crate re-exports it under that name
 so callers can handle load failures without importing the utility crate. Credential lookup itself
 returns a borrowed secret rather than an owned value or a file error.

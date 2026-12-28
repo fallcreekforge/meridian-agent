@@ -2,6 +2,10 @@
 
 Owns reusable customer-side synchronization orchestration.
 
+`SyncEngine::open` takes a database path, credential store, and factories for the producers and
+sender. It prepares and opens the outbox, then invokes the producer factory followed by the sender
+factory.
+
 `SyncEngine` runs each producer and the sender in separate supervised tasks. A producer polls
 immediately and waits for the configured interval after each poll. Its `ProducerContext` carries
 local credential access and lets the producer request a pooled connection or a write transaction.
