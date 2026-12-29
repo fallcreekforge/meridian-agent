@@ -29,7 +29,7 @@ async fn bootstrap_records_one_schema_and_seeds_lookup_rows() {
       let seeds: (bool, bool, bool) = sqlx::query_as(
          "SELECT EXISTS (SELECT 1 FROM mer_platform WHERE name = 'steam'),
                  EXISTS (SELECT 1 FROM mer_batch_process_status WHERE name = 'open'),
-                 EXISTS (SELECT 1 FROM mer_batch_process_status WHERE name = 'closed')",
+                 EXISTS (SELECT 1 FROM mer_batch_process_status WHERE name = 'successful')",
       )
       .fetch_one(&outbox.pool)
       .await

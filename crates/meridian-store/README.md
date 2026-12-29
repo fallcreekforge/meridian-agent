@@ -9,10 +9,11 @@ persistence, platform adapters, and local orchestration. These types live in
 [Architecture: Current state](../../ARCHITECTURE.md#current-state) for shared-type placement
 and implementation status.
 
-Platform adapters receive concrete ingestion handles for their collected data, with a shared
-`BatchProcessHandler` for batch lifecycle operations. The public
+`Ingest` defines how a platform queues a batch message. `SteamIngest` extends it with
+partner checkpoint reads. `SqliteSteamIngest` implements both traits. Platform adapters
+share a `BatchProcessHandler` for batch lifecycle operations. The public
 `meridian_store::Outbox::begin_write` method starts a SQLite `BEGIN IMMEDIATE` transaction
-for batch operations, ad-hoc SQL, and `SteamIngest::enqueue_message`. The caller commits or
+for batch operations, ad-hoc SQL, and `Ingest::enqueue_message`. The caller commits or
 rolls back the transaction as a unit. See the [`Outbox` implementation](src/lib.rs).
 
 Platform adapters start write transactions through `ProducerContext::begin_write` or
@@ -21,7 +22,7 @@ and atomic source-data, checkpoint, and outbox updates belong in this crate.
 
 `Outbox::register_agent` binds a database to the studio and agent IDs supplied by enrollment.
 Repeating the same binding succeeds. A different studio or agent uses a fresh database.
-`SteamIngest::enqueue_message` builds the V1 payload from the Steam games in the batch's sales
+`SqliteSteamIngest::enqueue_message` builds the V1 payload from the Steam games in the batch's sales
 rows, then stores the envelope with the registered IDs and a new message UUID. Delivery
 attempts reuse the stored envelope.
 

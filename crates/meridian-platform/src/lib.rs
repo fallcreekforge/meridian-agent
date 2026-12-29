@@ -1,5 +1,10 @@
 //! Platform-neutral data collection inside the customer environment.
 
+use std::{
+   collections::HashSet,
+   hash::BuildHasher,
+};
+
 pub use meridian_store::Platform;
 
 pub mod meridian_cloud;
@@ -18,15 +23,18 @@ pub use sender::{
    SenderError,
 };
 
-/// Constructs producers for the platform selection.
+/// Constructs one producer per selected platform in unspecified order.
 ///
-/// Returns a typed error when collection is unavailable for a selected
-/// platform.
+/// If any platform is unavailable, the entire selection fails.
 pub fn create_sources(
-   platforms: impl IntoIterator<Item = Platform>,
+   platforms: HashSet<Platform, impl BuildHasher>,
 ) -> Result<Vec<Box<dyn Producer>>, ProducerError> {
-   match platforms.into_iter().next() {
-      Some(Platform::Steam) => Ok(vec![steam::create_source()?]),
-      None => Ok(Vec::new()),
-   }
+   platforms
+      .into_iter()
+      .map(|platform| {
+         match platform {
+            Platform::Steam => Err(ProducerError::CollectionUnavailable(platform)),
+         }
+      })
+      .collect()
 }

@@ -65,8 +65,10 @@ After the outbox opens, the engine invokes the producer factory followed by the 
 Ctrl+C requests shutdown, as does SIGTERM on Unix. Name-to-ID resolution and collection
 filtering remain planned.
 
-`meridian-platform::create_sources` returns a typed unavailable error for a Steam selection.
-An empty platform selection produces an empty list.
+The CLI collects the platforms from all configured games into a `HashSet<Platform>`.
+`meridian-platform::create_sources` constructs one producer per platform or rejects the
+entire selection if any platform is unavailable. An empty set produces an empty list.
+Steam is the only platform variant and returns `ProducerError::CollectionUnavailable(Platform::Steam)`.
 
 `SyncEngine` supervises a recurring task for each producer and one sender task. Producer tasks
 start polling independently and notify the sender after each completed poll. The sender flushes
@@ -78,22 +80,30 @@ that are still running at the deadline.
 `ProducerContext` carries credentials and lets the producer check out a connection for ad-hoc
 SQL or begin a write transaction from the engine's outbox. The engine passes the context at
 the start of each poll. The context encapsulates the outbox reference. `SteamSource` owns an
-injected `SteamClient`, `SteamIngest`, and `BatchProcessHandler`. Batch operations, ad-hoc SQL,
-and `SteamIngest::enqueue_message` can share the caller's transaction. Closing requires an open
-status and a missing end time.
-`SteamClient` is a marker contract.
-`SteamSource::poll` returns the typed unavailable error. Writes for collected data and dispatch
-database operations remain planned.
-The Steam API reference describes upstream contracts and collection design requirements;
-the client does not implement those requests or collection behavior.
+injected `SteamClient`, `SteamDestination`, `Box<dyn SteamIngest>`, and `BatchProcessHandler`.
+`SteamIngest` extends `Ingest` with Steam partner checkpoint reads. `SqliteSteamIngest`
+implements both traits. Batch operations, ad-hoc SQL, and `Ingest::enqueue_message` can share the caller's
+transaction. Closing requires an open status and a missing end time.
+
+`SteamSource::poll` opens and commits a financial batch, calls `financial_ingestion`, and
+closes the batch in a separate transaction. The financial workflow returns changed dates,
+no change, or a Steam error without touching the batch lifecycle.
+`SteamWebApiClient` implements `GetChangedDatesForPartner`. The Steam-specific destination
+contract supplies the acknowledged watermark. The adapter releases its local connection before
+either network request. A failed batch links a sanitized error code and message in the same
+transaction as the end time. Discovery never writes a checkpoint.
+
+The destination has a test implementation only. Detailed sales, finalization and dispatch
+database operations remain planned. When the watermark advances, `poll` records a failed
+batch and returns `CollectionUnavailable` so the next attempt uses the same checkpoint.
 
 ```text
 agent ──► load FileCredentialStore and select worker factories
    └──► SyncEngine::open (database path, credential store, producer factory, sender factory)
           ├──► Outbox::open_or_create (prepare file and initialize or verify schema)
-          ├──► producer factory (create_sources from configured platforms)
+          ├──► CLI producer factory → unique platforms across games → create_sources
           │      ├──► empty producer list (empty selection)
-          │      └──► collection unavailable (Steam)
+          │      └──► reject selection (Steam unavailable)
           └──► sender factory (meridian_cloud::create_sender) after successful source creation
 
 SyncEngine
@@ -106,6 +116,17 @@ SyncEngine
   └──► one sender task
          └──► Sender::flush(SenderContext) on startup, notification, or retry
                      └──► SenderContext::begin_write → Outbox::begin_write
+
+SteamSource::poll (injected source)
+  ├──► BatchProcessHandler → open financial batch and commit
+  ├──► financial_ingestion
+  │      ├──► dyn SteamIngest → committed_watermark (SqliteSteamIngest or test substitute)
+  │      ├──► SteamDestination → acknowledged watermark or offline fallback
+  │      └──► SteamClient → GetChangedDatesForPartner
+  └──► BatchProcessHandler → close financial batch and commit
+          ├──► unchanged, no dates → close successful_no_change
+          ├──► advanced → failed with CollectionUnavailable
+          └──► ingestion error → failed with linked error
 ```
 
 `MeridianSender` is the customer-side `Sender` adapter for Meridian Cloud. It owns an injected
@@ -115,7 +136,7 @@ the engine's outbox. The context encapsulates the outbox reference. `Dispatch` i
 of the pool. `MeridianSender::flush` returns a dispatch-unavailable error.
 The Cloud sender factory supplies a placeholder implementation of the client marker.
 The local store binds a database to one studio and agent through `Outbox::register_agent`.
-`SteamIngest::enqueue_message` queries the Steam games represented in the batch's sales rows
+`SqliteSteamIngest::enqueue_message` queries the Steam games represented in the batch's sales rows
 and projects their IDs and names into the V1 envelope. It includes the registered studio and
 agent IDs and a new message UUID, then inserts the pending outbox row in the caller's
 transaction. Cloud enrollment and runtime ingestion calls to enqueue remain planned.
@@ -157,7 +178,7 @@ embedded seeds.sql ─────────► insert missing lookup rows
                                ├──► Outbox::connection → pooled SQLite connection
                                └──► Outbox::begin_write → caller-owned transaction
                                                            used by batch operations, ad-hoc SQL,
-                                                           and SteamIngest::enqueue_message
+                                                           and Ingest::enqueue_message
 ```
 
 Before the first supported database release, the PR check loads the declarative schema into an
@@ -217,7 +238,7 @@ development. Command invocation semantics are not an architectural constraint.
 
 The local core remains platform-neutral and depends on the credential and platform
 contracts. The engine uses the outbox directly and provides database access on demand through the
-producer context. Platform adapters use concrete ingestion handles for their collected data and a
+producer context. Platform adapters use platform-specific traits that extend `Ingest` and a
 shared batch lifecycle handler. A database phase uses one checkout, and related writes share a
 transaction. Adapters release the connection before making network calls. The store owns the SQL
 for ingestion, batch lifecycle, and dispatch operations. The sender opens separate transactions

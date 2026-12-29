@@ -14,6 +14,8 @@ use crate::steam::SteamError;
 
 #[derive(Debug, Error)]
 pub enum ProducerError {
+   #[error("{0:?} collection is unavailable.")]
+   CollectionUnavailable(Platform),
    #[error(transparent)]
    Steam(#[from] SteamError),
    #[error(transparent)]

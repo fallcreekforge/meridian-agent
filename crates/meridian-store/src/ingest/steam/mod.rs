@@ -1,59 +1,20 @@
-use uuid::Uuid;
+use async_trait::async_trait;
 
-use crate::{
-   AgentRegistration,
-   GameV1,
-   MessageId,
-   Outbox,
-   OutboxError,
-   Platform,
-   PlatformGameId,
-   SqliteTransaction,
-   SyncEnvelopeV1,
-};
+use super::Ingest;
+use crate::OutboxError;
 
+mod adapter;
 mod queries;
 
-/// SQLite ingestion handle for data collected from Steam.
-pub struct Ingestion;
+pub use adapter::SqliteSteamIngest;
 
-impl Ingestion {
-   /// Queues a pending sync envelope for the Steam games in the batch's sales
-   /// rows.
-   /// Returns the message ID stored in the envelope for delivery retries.
-   /// The caller commits or rolls back with the related ingestion writes.
-   pub async fn enqueue_message(
+/// Persistence operations specific to Steam collection.
+#[async_trait]
+pub trait SteamIngest: Ingest {
+   /// Reads the last finalized checkpoint for this installation's Steam
+   /// partner.
+   async fn committed_watermark(
       &self,
-      transaction: &mut SqliteTransaction<'_>,
-      source_batch_process_id: i64,
-   ) -> Result<MessageId, OutboxError> {
-      let applications = queries::games_for_batch(transaction, source_batch_process_id).await?;
-      let games = applications
-         .into_iter()
-         .map(|(application_id, app_id, name)| {
-            let (Some(app_id), Some(name)) = (app_id, name) else {
-               return Err(OutboxError::MissingGameMetadata(application_id));
-            };
-            Ok(GameV1 {
-               platform: Platform::Steam,
-               platform_game_id: PlatformGameId::new(app_id.to_string()),
-               name,
-            })
-         })
-         .collect::<Result<_, _>>()?;
-      let registration = AgentRegistration::load(&mut **transaction)
-         .await?
-         .ok_or(OutboxError::AgentNotRegistered)?;
-      let message_id = MessageId::from(Uuid::new_v4());
-      let envelope = SyncEnvelopeV1::new(
-         registration.studio_id,
-         registration.agent_id,
-         message_id,
-         games,
-      );
-      let payload = serde_json::to_string(&envelope)?;
-
-      Outbox::insert_pending_message(transaction, source_batch_process_id, &payload).await?;
-      Ok(message_id)
-   }
+      connection: &mut sqlx::SqliteConnection,
+   ) -> Result<Option<u64>, OutboxError>;
 }

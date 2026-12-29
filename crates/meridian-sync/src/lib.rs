@@ -259,6 +259,7 @@ pub enum SyncEngineError {
 mod tests {
    use std::{
       cell::Cell,
+      collections::HashSet,
       env,
       fs,
       future::pending,
@@ -285,7 +286,9 @@ mod tests {
       steam::SteamError,
    };
    use meridian_store::{
+      BatchOutcome,
       BatchProcessHandler,
+      BatchProcessType,
       Platform,
    };
    use tokio::{
@@ -340,10 +343,14 @@ mod tests {
             let mut transaction = context.begin_write().await?;
             let batches = BatchProcessHandler;
             let batch_id = batches
-               .open_batch_process(&mut transaction, Platform::Steam, "ingestion")
+               .open_batch_process(
+                  &mut transaction,
+                  Platform::Steam,
+                  BatchProcessType::FinancialIngestion,
+               )
                .await?;
             batches
-               .close_batch_process(&mut transaction, batch_id)
+               .close_batch_process(&mut transaction, batch_id, BatchOutcome::Successful)
                .await?;
             transaction.commit().await.unwrap();
          }
@@ -459,10 +466,10 @@ mod tests {
 
    #[test]
    fn source_factory_rejects_unavailable_steam_collection() {
-      assert!(create_sources([]).unwrap().is_empty());
+      assert!(create_sources(HashSet::new()).unwrap().is_empty());
       assert!(matches!(
-         create_sources([Platform::Steam]),
-         Err(ProducerError::Steam(SteamError::CollectionUnavailable))
+         create_sources(HashSet::from([Platform::Steam])),
+         Err(ProducerError::CollectionUnavailable(Platform::Steam))
       ));
    }
 

@@ -77,6 +77,20 @@ uses a Financial API Group key with partner-wide scope. All methods below use GE
 
 ### Changed dates
 
+Meridian supplies the financial key in the sensitive
+[`x-webapi-key` header](https://partner.steamgames.com/doc/webapi_overview/auth).
+The examples below illustrate Valve's query parameter form.
+
+**2026-12-28 — View grant scope decision.** Default to `include_view_grants=false`
+for a single Steam partner per installation. Use the same scope for changed dates and
+detailed sales. Before enabling view grants, establish a checkpoint for the expanded scope.
+Reusing the narrower checkpoint could skip historical dates visible through grants.
+
+Meridian requires JSON objects at the root and in `response`. If present, `dates` must
+be an array of strings. An omitted list means no changes only when the watermark is
+unchanged. A lower watermark signals a regression even if the list is omitted. An
+advancing watermark requires an explicit list.
+
 ```http
 GET /IPartnerFinancialsService/GetChangedDatesForPartner/v001/?key=SYNTHETIC_FINANCIAL_KEY&highwatermark=0&include_view_grants=false HTTP/1.1
 Host: partner.steam-api.com
@@ -511,7 +525,11 @@ http get $"https://partner.steam-api.com/IPartnerFinancialsService/GetAppWishlis
 Sales dates use Pacific Time; wishlist dates use GMT. Accepted date formats: `YYYY-MM-DD`,
 `YYYY/MM/DD`, `YYYYMMDD`. Pass changed-date strings unchanged into sales requests.
 
-Start the partner cursor at zero. For each changed date, restart its sales cursor at zero;
+Use the greater of the local committed watermark and the destination's acknowledged watermark.
+Start at zero when both are absent. If the destination is unavailable, continue only with an
+existing local checkpoint. An invalid checkpoint fails the batch.
+
+For each changed date, restart its sales cursor at zero;
 continue with `max_id` until it equals the requested cursor. Replace the entire date, including
 deleted rows. Wishlist refreshes cover open dates; closed dates need no repeated retrieval.
 

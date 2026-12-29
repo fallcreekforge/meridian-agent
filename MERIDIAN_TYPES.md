@@ -21,7 +21,7 @@ to the outbound payload. [SECURITY.md](SECURITY.md)
 - The platform API exposes `Platform` for source selection and uses it in its producer contract.
   The CLI uses that type in its game configuration. [Platform API](crates/meridian-platform/src/lib.rs) · [CLI configuration](crates/meridian-cli/src/config/schema.rs)
 - The store uses the identifiers in agent registration and builds outbound envelopes in the Steam
-  ingestion handle. [Registration](crates/meridian-store/src/registration.rs) · [Steam ingestion](crates/meridian-store/src/ingest/steam/mod.rs)
+  ingestion handle. [Registration](crates/meridian-store/src/registration.rs) · [Steam ingestion](crates/meridian-store/src/ingest/steam/adapter.rs)
 - The sync engine's test producers use `Platform` to implement the producer contract. [Engine tests](crates/meridian-sync/src/lib.rs)
 
 The CLI owns configuration records such as `GameConfig`. The store owns `AgentRegistration`,

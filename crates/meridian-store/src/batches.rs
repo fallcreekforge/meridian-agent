@@ -16,6 +16,24 @@ pub enum BatchProcessError {
    BatchNotOpen(i64),
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum BatchProcessType {
+   FinancialIngestion,
+   WishlistIngestion,
+   Dispatch,
+}
+
+/// A terminal transition. Failure details must be safe to persist.
+#[derive(Clone, Copy, Debug)]
+pub enum BatchOutcome<'a> {
+   Successful,
+   SuccessfulNoChange,
+   Failed {
+      code:    &'static str,
+      message: &'a str,
+   },
+}
+
 /// Persists the lifecycle of batches across platforms.
 pub struct BatchProcessHandler;
 
@@ -27,8 +45,13 @@ impl BatchProcessHandler {
       &self,
       transaction: &mut SqliteTransaction<'_>,
       platform: Platform,
-      process_type: &str,
+      process_type: BatchProcessType,
    ) -> Result<i64, BatchProcessError> {
+      let process_type = match process_type {
+         BatchProcessType::FinancialIngestion => "financial_ingestion",
+         BatchProcessType::WishlistIngestion => "wishlist_ingestion",
+         BatchProcessType::Dispatch => "dispatch",
+      };
       let platform_name = match platform {
          Platform::Steam => "steam",
       };
@@ -53,16 +76,22 @@ impl BatchProcessHandler {
       .ok_or(BatchProcessError::UnknownProcessType)
    }
 
-   /// Records the end time and closed status of an open batch together.
+   /// Ends an open batch and links any failure in the caller's transaction.
    ///
    /// Returns [`BatchProcessError::BatchNotOpen`] when the ID identifies no
-   /// open batch. The caller commits or rolls back the transaction.
+   /// open batch. Roll back the transaction on any error.
    pub async fn close_batch_process(
       &self,
       transaction: &mut SqliteTransaction<'_>,
       batch_process_id: i64,
+      outcome: BatchOutcome<'_>,
    ) -> Result<(), BatchProcessError> {
-      let status_id = batch_status(transaction, "closed").await?;
+      let status = match outcome {
+         BatchOutcome::Successful => "successful",
+         BatchOutcome::SuccessfulNoChange => "successful_no_change",
+         BatchOutcome::Failed { .. } => "failed",
+      };
+      let status_id = batch_status(transaction, status).await?;
       let result = sqlx::query(
          "UPDATE mer_batch_process
           SET process_end = CURRENT_TIMESTAMP, batch_process_status_id = ?1
@@ -77,6 +106,26 @@ impl BatchProcessHandler {
       .await?;
       if result.rows_affected() == 0 {
          return Err(BatchProcessError::BatchNotOpen(batch_process_id));
+      }
+      if let BatchOutcome::Failed { code, message } = outcome {
+         let error_id: i64 = sqlx::query_scalar(
+            "INSERT INTO mer_error (error_code, message) VALUES (?1, ?2) RETURNING error_id",
+         )
+         .bind(code)
+         .bind(message)
+         .fetch_one(&mut **transaction)
+         .await?;
+         sqlx::query(
+            "INSERT INTO mer_batch_process_error
+                (batch_process_id, error_id, created_date, batch_process_error_status_id)
+             SELECT ?1, ?2, CURRENT_TIMESTAMP, batch_process_error_status_id
+             FROM mer_batch_process_error_status WHERE name = 'open' LIMIT 1
+             RETURNING batch_process_error_id",
+         )
+         .bind(batch_process_id)
+         .bind(error_id)
+         .fetch_one(&mut **transaction)
+         .await?;
       }
       Ok(())
    }

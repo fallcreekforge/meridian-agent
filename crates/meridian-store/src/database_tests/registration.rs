@@ -4,11 +4,13 @@ use super::support::TestDatabase;
 use crate::{
    AgentRegistration,
    BatchProcessHandler,
+   BatchProcessType,
    GameV1,
    Outbox,
    OutboxError,
    Platform,
    PlatformGameId,
+   SqliteSteamIngest,
    SteamIngest,
    StudioId,
    SyncEnvelopeV1,
@@ -77,19 +79,22 @@ async fn competing_registrations_bind_the_database_once() {
 
 #[tokio::test]
 async fn enqueue_persists_the_registered_identity_and_message_id() {
+   let ingest: &dyn SteamIngest = &SqliteSteamIngest;
    let database = TestDatabase::new();
    let outbox = database.open().await;
    let mut transaction = outbox.begin_write().await.unwrap();
    let batch_id = BatchProcessHandler
-      .open_batch_process(&mut transaction, Platform::Steam, "ingestion")
+      .open_batch_process(
+         &mut transaction,
+         Platform::Steam,
+         BatchProcessType::FinancialIngestion,
+      )
       .await
       .unwrap();
    transaction.commit().await.unwrap();
    let mut transaction = outbox.begin_write().await.unwrap();
    assert!(matches!(
-      SteamIngest
-         .enqueue_message(&mut transaction, batch_id)
-         .await,
+      ingest.enqueue_message(&mut transaction, batch_id).await,
       Err(OutboxError::AgentNotRegistered)
    ));
    transaction.rollback().await.unwrap();
@@ -103,7 +108,11 @@ async fn enqueue_persists_the_registered_identity_and_message_id() {
    }];
    let mut transaction = outbox.begin_write().await.unwrap();
    let other_batch_id = BatchProcessHandler
-      .open_batch_process(&mut transaction, Platform::Steam, "ingestion")
+      .open_batch_process(
+         &mut transaction,
+         Platform::Steam,
+         BatchProcessType::FinancialIngestion,
+      )
       .await
       .unwrap();
    sqlx::query(
@@ -122,7 +131,7 @@ async fn enqueue_persists_the_registered_identity_and_message_id() {
    .execute(&mut *transaction)
    .await
    .unwrap();
-   let message_id = SteamIngest
+   let message_id = ingest
       .enqueue_message(&mut transaction, batch_id)
       .await
       .unwrap();
