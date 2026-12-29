@@ -43,7 +43,13 @@ pub use batches::{
    BatchProcessType,
 };
 pub use dispatch::Dispatch;
-pub use ingest::steam::Ingestion as SteamIngest;
+pub use ingest::{
+   Ingest,
+   steam::{
+      SqliteSteamIngest,
+      SteamIngest,
+   },
+};
 pub use registration::AgentRegistration;
 pub use types::{
    AgentId,

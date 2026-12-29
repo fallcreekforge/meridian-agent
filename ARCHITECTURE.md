@@ -78,8 +78,9 @@ that are still running at the deadline.
 `ProducerContext` carries credentials and lets the producer check out a connection for ad-hoc
 SQL or begin a write transaction from the engine's outbox. The engine passes the context at
 the start of each poll. The context encapsulates the outbox reference. `SteamSource` owns an
-injected `SteamClient`, `SteamDestination`, `SteamIngest`, and `BatchProcessHandler`.
-Batch operations, ad-hoc SQL, and `SteamIngest::enqueue_message` can share the caller's
+injected `SteamClient`, `SteamDestination`, `Box<dyn SteamIngest>`, and `BatchProcessHandler`.
+`SteamIngest` extends `Ingest` with Steam partner checkpoint reads. `SqliteSteamIngest`
+implements both traits. Batch operations, ad-hoc SQL, and `Ingest::enqueue_message` can share the caller's
 transaction. Closing requires an open status and a missing end time.
 
 `SteamSource::poll` opens and commits a financial batch, calls `financial_ingestion`, and
@@ -117,7 +118,7 @@ SyncEngine
 SteamSource::poll (injected source)
   ├──► BatchProcessHandler → open financial batch and commit
   ├──► financial_ingestion
-  │      ├──► SteamIngest → last committed local watermark
+  │      ├──► dyn SteamIngest → committed_watermark (SqliteSteamIngest or test substitute)
   │      ├──► SteamDestination → acknowledged watermark or offline fallback
   │      └──► SteamClient → GetChangedDatesForPartner
   └──► BatchProcessHandler → close financial batch and commit
@@ -133,7 +134,7 @@ the engine's outbox. The context encapsulates the outbox reference. `Dispatch` i
 of the pool. `MeridianSender::flush` returns a dispatch-unavailable error.
 The Cloud sender factory supplies a placeholder implementation of the client marker.
 The local store binds a database to one studio and agent through `Outbox::register_agent`.
-`SteamIngest::enqueue_message` queries the Steam games represented in the batch's sales rows
+`SqliteSteamIngest::enqueue_message` queries the Steam games represented in the batch's sales rows
 and projects their IDs and names into the V1 envelope. It includes the registered studio and
 agent IDs and a new message UUID, then inserts the pending outbox row in the caller's
 transaction. Cloud enrollment and runtime ingestion calls to enqueue remain planned.
@@ -175,7 +176,7 @@ embedded seeds.sql ─────────► insert missing lookup rows
                                ├──► Outbox::connection → pooled SQLite connection
                                └──► Outbox::begin_write → caller-owned transaction
                                                            used by batch operations, ad-hoc SQL,
-                                                           and SteamIngest::enqueue_message
+                                                           and Ingest::enqueue_message
 ```
 
 Before the first supported database release, the PR check loads the declarative schema into an
@@ -235,7 +236,7 @@ development. Command invocation semantics are not an architectural constraint.
 
 The local core remains platform-neutral and depends on the credential and platform
 contracts. The engine uses the outbox directly and provides database access on demand through the
-producer context. Platform adapters use concrete ingestion handles for their collected data and a
+producer context. Platform adapters use platform-specific traits that extend `Ingest` and a
 shared batch lifecycle handler. A database phase uses one checkout, and related writes share a
 transaction. Adapters release the connection before making network calls. The store owns the SQL
 for ingestion, batch lifecycle, and dispatch operations. The sender opens separate transactions

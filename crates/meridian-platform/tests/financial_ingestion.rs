@@ -34,8 +34,13 @@ use meridian_store::{
    BatchOutcome,
    BatchProcessHandler,
    BatchProcessType,
+   Ingest,
+   MessageId,
    Outbox,
+   OutboxError,
    Platform,
+   SqliteSteamIngest,
+   SqliteTransaction,
    SteamIngest,
 };
 
@@ -54,6 +59,29 @@ struct Destination(Result<Option<u64>, DestinationWatermarkError>);
 impl SteamDestination for Destination {
    async fn committed_watermark(&self) -> Result<Option<u64>, DestinationWatermarkError> {
       self.0
+   }
+}
+
+struct FixedWatermark(u64);
+
+#[async_trait]
+impl Ingest for FixedWatermark {
+   async fn enqueue_message(
+      &self,
+      _transaction: &mut SqliteTransaction<'_>,
+      _source_batch_process_id: i64,
+   ) -> Result<MessageId, OutboxError> {
+      panic!("An unchanged watermark must not enqueue a message")
+   }
+}
+
+#[async_trait]
+impl SteamIngest for FixedWatermark {
+   async fn committed_watermark(
+      &self,
+      _connection: &mut sqlx::SqliteConnection,
+   ) -> Result<Option<u64>, OutboxError> {
+      Ok(Some(self.0))
    }
 }
 
@@ -91,7 +119,7 @@ fn source(
          dates,
       }))
       .destination(Box::new(Destination(destination)))
-      .ingest(SteamIngest)
+      .ingest(Box::new(SqliteSteamIngest))
       .batch_processes(BatchProcessHandler)
       .build()
 }
@@ -145,6 +173,28 @@ async fn checkpoint(outbox: &Outbox, value: &str, outcome: Option<BatchOutcome<'
 }
 
 #[tokio::test]
+async fn poll_can_use_an_injected_watermark_without_a_stored_checkpoint() {
+   let (_database, outbox) = Database::open("injected").await;
+   let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+   let steam = SteamSource::builder()
+      .client(Box::new(Client {
+         expected: Some(42),
+         returned: Some(42),
+         dates:    &[],
+      }))
+      .destination(Box::new(Destination(Err(
+         DestinationWatermarkError::Unavailable,
+      ))))
+      .ingest(Box::new(FixedWatermark(42)))
+      .batch_processes(BatchProcessHandler)
+      .build();
+   steam
+      .poll(ProducerContext::new(&credentials, &outbox))
+      .await
+      .unwrap();
+}
+
+#[tokio::test]
 async fn poll_uses_the_greatest_committed_watermark_without_advancing_it() {
    let (_database, outbox) = Database::open("advance").await;
    let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
@@ -195,7 +245,7 @@ async fn a_fresh_installation_can_resume_at_the_destination_and_close_without_ch
       true
    )]);
    assert_eq!(
-      SteamIngest
+      SqliteSteamIngest
          .committed_watermark(&mut outbox.connection().await.unwrap())
          .await
          .unwrap(),

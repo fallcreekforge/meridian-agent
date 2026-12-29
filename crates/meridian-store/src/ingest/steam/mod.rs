@@ -1,5 +1,7 @@
+use async_trait::async_trait;
 use uuid::Uuid;
 
+use super::Ingest;
 use crate::{
    AgentRegistration,
    GameV1,
@@ -14,13 +16,23 @@ use crate::{
 
 mod queries;
 
-/// SQLite ingestion handle for data collected from Steam.
-pub struct Ingestion;
-
-impl Ingestion {
+/// Persistence operations specific to Steam collection.
+#[async_trait]
+pub trait SteamIngest: Ingest {
    /// Reads the last finalized checkpoint for this installation's Steam
    /// partner.
-   pub async fn committed_watermark(
+   async fn committed_watermark(
+      &self,
+      connection: &mut sqlx::SqliteConnection,
+   ) -> Result<Option<u64>, OutboxError>;
+}
+
+/// SQLite ingestion handle for data collected from Steam.
+pub struct SqliteSteamIngest;
+
+#[async_trait]
+impl SteamIngest for SqliteSteamIngest {
+   async fn committed_watermark(
       &self,
       connection: &mut sqlx::SqliteConnection,
    ) -> Result<Option<u64>, OutboxError> {
@@ -33,12 +45,13 @@ impl Ingestion {
          })
          .transpose()
    }
+}
 
+#[async_trait]
+impl Ingest for SqliteSteamIngest {
    /// Queues a pending sync envelope for the Steam games in the batch's sales
    /// rows.
-   /// Returns the message ID stored in the envelope for delivery retries.
-   /// The caller commits or rolls back with the related ingestion writes.
-   pub async fn enqueue_message(
+   async fn enqueue_message(
       &self,
       transaction: &mut SqliteTransaction<'_>,
       source_batch_process_id: i64,

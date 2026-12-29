@@ -14,10 +14,11 @@ use crate::{
    BatchProcessError,
    BatchProcessHandler,
    BatchProcessType,
+   Ingest as _,
    Outbox,
    OutboxError,
    Platform,
-   SteamIngest,
+   SqliteSteamIngest,
    StudioId,
 };
 
@@ -116,7 +117,7 @@ async fn rollback_after_a_constraint_failure_leaves_no_partial_rows() {
          .execute(&mut *transaction)
          .await
          .unwrap();
-      SteamIngest
+      SqliteSteamIngest
          .enqueue_message(&mut transaction, batch_id)
          .await
          .unwrap();

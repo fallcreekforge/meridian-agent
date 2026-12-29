@@ -86,7 +86,7 @@ pub(crate) fn create_source() -> Result<Box<dyn Producer>, SteamError> {
 pub struct SteamSource {
    client:          Box<dyn SteamClient>,
    destination:     Box<dyn SteamDestination>,
-   ingest:          SteamIngest,
+   ingest:          Box<dyn SteamIngest>,
    batch_processes: BatchProcessHandler,
 }
 
@@ -99,7 +99,7 @@ impl SteamSource {
    pub fn new(
       client: Box<dyn SteamClient>,
       destination: Box<dyn SteamDestination>,
-      ingest: SteamIngest,
+      ingest: Box<dyn SteamIngest>,
       batch_processes: BatchProcessHandler,
    ) -> Self {
       Self {
