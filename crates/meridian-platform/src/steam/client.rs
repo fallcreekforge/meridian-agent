@@ -99,12 +99,12 @@ impl SteamClient for SteamWebApiClient {
 }
 
 #[derive(Deserialize)]
-struct Envelope {
-   response: PartnerChanges,
+struct GetChangedDatesForPartnerResponse {
+   response: ChangedDatesPayload,
 }
 
 #[derive(Deserialize)]
-struct PartnerChanges {
+struct ChangedDatesPayload {
    dates:                Option<Vec<String>>,
    result_highwatermark: String,
 }
@@ -123,7 +123,7 @@ async fn decode_changed_dates(
       });
    }
    let changes = response
-      .json::<Envelope>()
+      .json::<GetChangedDatesForPartnerResponse>()
       .await
       .map_err(|_| SteamClientError::InvalidResponse)?
       .response;
