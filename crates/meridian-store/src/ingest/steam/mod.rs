@@ -18,6 +18,22 @@ mod queries;
 pub struct Ingestion;
 
 impl Ingestion {
+   /// Reads the last finalized checkpoint for this installation's Steam
+   /// partner.
+   pub async fn committed_watermark(
+      &self,
+      connection: &mut sqlx::SqliteConnection,
+   ) -> Result<Option<u64>, OutboxError> {
+      queries::committed_watermark(connection)
+         .await?
+         .map(|value| {
+            value
+               .parse()
+               .map_err(|_| OutboxError::InvalidSteamWatermark)
+         })
+         .transpose()
+   }
+
    /// Queues a pending sync envelope for the Steam games in the batch's sales
    /// rows.
    /// Returns the message ID stored in the envelope for delivery retries.

@@ -10,12 +10,15 @@ mod client;
 
 pub(super) use adapter::create_source;
 pub use adapter::{
+   DestinationWatermarkError,
+   SteamDestination,
    SteamError,
    SteamSource,
    SteamSourceBuilder,
 };
 pub use client::{
+   ChangedDates,
    SteamClient,
+   SteamClientError,
    SteamWebApiClient,
-   SteamWebApiClientBuilder,
 };

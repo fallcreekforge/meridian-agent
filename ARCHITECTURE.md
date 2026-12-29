@@ -78,14 +78,21 @@ that are still running at the deadline.
 `ProducerContext` carries credentials and lets the producer check out a connection for ad-hoc
 SQL or begin a write transaction from the engine's outbox. The engine passes the context at
 the start of each poll. The context encapsulates the outbox reference. `SteamSource` owns an
-injected `SteamClient`, `SteamIngest`, and `BatchProcessHandler`. Batch operations, ad-hoc SQL,
-and `SteamIngest::enqueue_message` can share the caller's transaction. Closing requires an open
-status and a missing end time.
-`SteamClient` is a marker contract.
-`SteamSource::poll` returns the typed unavailable error. Writes for collected data and dispatch
-database operations remain planned.
-The Steam API reference describes upstream contracts and collection design requirements;
-the client does not implement those requests or collection behavior.
+injected `SteamClient`, `SteamDestination`, `SteamIngest`, and `BatchProcessHandler`.
+Batch operations, ad-hoc SQL, and `SteamIngest::enqueue_message` can share the caller's
+transaction. Closing requires an open status and a missing end time.
+
+`SteamSource::poll` opens and commits a financial batch, calls `financial_ingestion`, and
+closes the batch in a separate transaction. The financial workflow returns changed dates,
+no change, or a Steam error without touching the batch lifecycle.
+`SteamWebApiClient` implements `GetChangedDatesForPartner`. The Steam-specific destination
+contract supplies the acknowledged watermark. The adapter releases its local connection before
+either network request. A failed batch links a sanitized error code and message in the same
+transaction as the end time. Discovery never writes a checkpoint.
+
+The destination has a test implementation only. Detailed sales, finalization and dispatch
+database operations remain planned. When the watermark advances, `poll` records a failed
+batch and returns `CollectionUnavailable` so the next attempt uses the same checkpoint.
 
 ```text
 agent ──► load FileCredentialStore and select worker factories
@@ -106,6 +113,17 @@ SyncEngine
   └──► one sender task
          └──► Sender::flush(SenderContext) on startup, notification, or retry
                      └──► SenderContext::begin_write → Outbox::begin_write
+
+SteamSource::poll (injected source)
+  ├──► BatchProcessHandler → open financial batch and commit
+  ├──► financial_ingestion
+  │      ├──► SteamIngest → last committed local watermark
+  │      ├──► SteamDestination → acknowledged watermark or offline fallback
+  │      └──► SteamClient → GetChangedDatesForPartner
+  └──► BatchProcessHandler → close financial batch and commit
+          ├──► unchanged, no dates → close successful_no_change
+          ├──► advanced → failed with CollectionUnavailable
+          └──► ingestion error → failed with linked error
 ```
 
 `MeridianSender` is the customer-side `Sender` adapter for Meridian Cloud. It owns an injected

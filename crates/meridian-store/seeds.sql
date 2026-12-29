@@ -9,7 +9,7 @@ WHERE NOT EXISTS (
 );
 
 WITH batch_types (name) AS (
-    VALUES ('ingestion'), ('dispatch')
+    VALUES ('financial_ingestion'), ('wishlist_ingestion'), ('dispatch')
 )
 
 INSERT INTO mer_batch_process_type (name)
@@ -22,7 +22,7 @@ WHERE NOT EXISTS (
 );
 
 WITH batch_statuses (name) AS (
-    VALUES ('open'), ('closed')
+    VALUES ('open'), ('successful'), ('successful_no_change'), ('failed')
 )
 
 INSERT INTO mer_batch_process_status (name)
@@ -32,6 +32,13 @@ WHERE NOT EXISTS (
     SELECT 1
     FROM mer_batch_process_status
     WHERE mer_batch_process_status.name = batch_statuses.name
+);
+
+INSERT INTO mer_batch_process_error_status (name)
+SELECT 'open'
+WHERE NOT EXISTS (
+    SELECT 1 FROM mer_batch_process_error_status
+    WHERE name = 'open'
 );
 
 INSERT INTO mer_delivery_state (name)

@@ -9,7 +9,8 @@ submodules.
 
 Pass selected platforms to `create_sources`. It returns a typed error
 for a selection whose collection is unavailable. `SteamSource` receives a typed client,
-a concrete `SteamIngest` handle, and a shared `BatchProcessHandler`.
+a `SteamDestination` for acknowledged financial progress, a concrete `SteamIngest` handle,
+and a shared `BatchProcessHandler`.
 Local orchestration supplies a `ProducerContext` to each `Producer::poll`. The context provides
 credentials and on-demand SQLite access. Use `connection()` for a standalone ad-hoc phase and
 `begin_write()` to share one transaction across related operations. The adapter coordinates

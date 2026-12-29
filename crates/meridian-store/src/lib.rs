@@ -37,8 +37,10 @@ pub mod types;
 #[cfg(test)] mod database_tests;
 
 pub use batches::{
+   BatchOutcome,
    BatchProcessError,
    BatchProcessHandler,
+   BatchProcessType,
 };
 pub use dispatch::Dispatch;
 pub use ingest::steam::Ingestion as SteamIngest;
@@ -185,6 +187,8 @@ pub enum OutboxError {
    MissingGameMetadata(i64),
    #[error("The database contains an invalid registered agent ID.")]
    InvalidRegisteredAgentId(#[source] uuid::Error),
+   #[error("The stored Steam partner watermark is invalid.")]
+   InvalidSteamWatermark,
    #[error("Could not encode the sync envelope.")]
    EnvelopeEncoding(#[from] serde_json::Error),
    #[error(transparent)]

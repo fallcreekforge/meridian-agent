@@ -285,7 +285,9 @@ mod tests {
       steam::SteamError,
    };
    use meridian_store::{
+      BatchOutcome,
       BatchProcessHandler,
+      BatchProcessType,
       Platform,
    };
    use tokio::{
@@ -340,10 +342,14 @@ mod tests {
             let mut transaction = context.begin_write().await?;
             let batches = BatchProcessHandler;
             let batch_id = batches
-               .open_batch_process(&mut transaction, Platform::Steam, "ingestion")
+               .open_batch_process(
+                  &mut transaction,
+                  Platform::Steam,
+                  BatchProcessType::FinancialIngestion,
+               )
                .await?;
             batches
-               .close_batch_process(&mut transaction, batch_id)
+               .close_batch_process(&mut transaction, batch_id, BatchOutcome::Successful)
                .await?;
             transaction.commit().await.unwrap();
          }

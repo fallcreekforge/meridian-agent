@@ -1186,10 +1186,14 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bon",
+ "http",
  "meridian-credential-store",
  "meridian-store",
  "reqwest",
+ "serde",
+ "sqlx",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

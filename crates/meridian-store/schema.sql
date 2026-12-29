@@ -14,6 +14,7 @@ CREATE TABLE IF NOT EXISTS mer_platform (
 
 CREATE TABLE IF NOT EXISTS mer_error (
     error_id    INTEGER PRIMARY KEY,
+    error_code  TEXT NOT NULL,
     message     TEXT,
     stack_trace TEXT
 );

@@ -12,7 +12,13 @@ bon.workspace                       = true
 meridian-credential-store.workspace = true
 meridian-store.workspace            = true
 reqwest.workspace                   = true
+serde.workspace                     = true
 thiserror.workspace                 = true
+
+[dev-dependencies]
+http            = "1"
+sqlx.workspace  = true
+tokio.workspace = true
 
 [lints]
 workspace = true

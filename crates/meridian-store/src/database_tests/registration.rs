@@ -4,6 +4,7 @@ use super::support::TestDatabase;
 use crate::{
    AgentRegistration,
    BatchProcessHandler,
+   BatchProcessType,
    GameV1,
    Outbox,
    OutboxError,
@@ -81,7 +82,11 @@ async fn enqueue_persists_the_registered_identity_and_message_id() {
    let outbox = database.open().await;
    let mut transaction = outbox.begin_write().await.unwrap();
    let batch_id = BatchProcessHandler
-      .open_batch_process(&mut transaction, Platform::Steam, "ingestion")
+      .open_batch_process(
+         &mut transaction,
+         Platform::Steam,
+         BatchProcessType::FinancialIngestion,
+      )
       .await
       .unwrap();
    transaction.commit().await.unwrap();
@@ -103,7 +108,11 @@ async fn enqueue_persists_the_registered_identity_and_message_id() {
    }];
    let mut transaction = outbox.begin_write().await.unwrap();
    let other_batch_id = BatchProcessHandler
-      .open_batch_process(&mut transaction, Platform::Steam, "ingestion")
+      .open_batch_process(
+         &mut transaction,
+         Platform::Steam,
+         BatchProcessType::FinancialIngestion,
+      )
       .await
       .unwrap();
    sqlx::query(
