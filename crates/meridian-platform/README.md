@@ -7,8 +7,11 @@ Adapters consume the foundation types owned by `meridian-store`, keep credential
 studio-controlled infrastructure, and isolate concrete API behavior in platform-specific
 submodules.
 
-Pass selected platforms to `create_sources`. It returns a typed error
-for a selection whose collection is unavailable. `SteamSource` receives a typed client,
+Pass a `HashSet<Platform>` to `create_sources`. It returns one producer per selected
+platform in unspecified order. If any platform is unavailable, the factory returns
+`ProducerError::CollectionUnavailable` with that platform and discards the selection.
+
+`SteamSource` receives a typed client,
 a `SteamDestination` for acknowledged financial progress, a `Box<dyn SteamIngest>` for
 local persistence, and a shared `BatchProcessHandler`. The source accepts `SqliteSteamIngest`
 or a test implementation of the same traits.

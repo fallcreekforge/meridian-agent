@@ -8,7 +8,6 @@
 mod adapter;
 mod client;
 
-pub(super) use adapter::create_source;
 pub use adapter::{
    DestinationWatermarkError,
    SteamDestination,

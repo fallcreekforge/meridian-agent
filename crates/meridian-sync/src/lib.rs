@@ -259,6 +259,7 @@ pub enum SyncEngineError {
 mod tests {
    use std::{
       cell::Cell,
+      collections::HashSet,
       env,
       fs,
       future::pending,
@@ -465,10 +466,10 @@ mod tests {
 
    #[test]
    fn source_factory_rejects_unavailable_steam_collection() {
-      assert!(create_sources([]).unwrap().is_empty());
+      assert!(create_sources(HashSet::new()).unwrap().is_empty());
       assert!(matches!(
-         create_sources([Platform::Steam]),
-         Err(ProducerError::Steam(SteamError::CollectionUnavailable))
+         create_sources(HashSet::from([Platform::Steam])),
+         Err(ProducerError::CollectionUnavailable(Platform::Steam))
       ));
    }
 

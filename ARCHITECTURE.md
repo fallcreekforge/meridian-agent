@@ -65,8 +65,10 @@ After the outbox opens, the engine invokes the producer factory followed by the 
 Ctrl+C requests shutdown, as does SIGTERM on Unix. Name-to-ID resolution and collection
 filtering remain planned.
 
-`meridian-platform::create_sources` returns a typed unavailable error for a Steam selection.
-An empty platform selection produces an empty list.
+The CLI collects the platforms from all configured games into a `HashSet<Platform>`.
+`meridian-platform::create_sources` constructs one producer per platform or rejects the
+entire selection if any platform is unavailable. An empty set produces an empty list.
+Steam is the only platform variant and returns `ProducerError::CollectionUnavailable(Platform::Steam)`.
 
 `SyncEngine` supervises a recurring task for each producer and one sender task. Producer tasks
 start polling independently and notify the sender after each completed poll. The sender flushes
@@ -99,9 +101,9 @@ batch and returns `CollectionUnavailable` so the next attempt uses the same chec
 agent ──► load FileCredentialStore and select worker factories
    └──► SyncEngine::open (database path, credential store, producer factory, sender factory)
           ├──► Outbox::open_or_create (prepare file and initialize or verify schema)
-          ├──► producer factory (create_sources from configured platforms)
+          ├──► CLI producer factory → unique platforms across games → create_sources
           │      ├──► empty producer list (empty selection)
-          │      └──► collection unavailable (Steam)
+          │      └──► reject selection (Steam unavailable)
           └──► sender factory (meridian_cloud::create_sender) after successful source creation
 
 SyncEngine

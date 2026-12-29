@@ -1,4 +1,5 @@
 use std::{
+   collections::HashSet,
    io,
    path::{
       Path,
@@ -14,6 +15,7 @@ use clap::{
 };
 use meridian_credential_store::FileCredentialStore;
 use meridian_platform::{
+   Platform,
    create_sources,
    meridian_cloud::create_sender,
 };
@@ -112,16 +114,22 @@ fn run_command(cmd: &Command) -> Result<(), String> {
    }
 }
 
+fn selected_platforms(games: &[GameConfig]) -> HashSet<Platform> {
+   games
+      .iter()
+      .flat_map(|game| game.platforms.iter().copied())
+      .collect()
+}
+
 async fn run_agent(
    database_path: &Path,
    games: &[GameConfig],
    credential_store: FileCredentialStore,
 ) -> Result<(), String> {
-   let selected_platforms = games.iter().flat_map(|game| game.platforms.iter().copied());
    let engine = SyncEngine::open(
       database_path,
       Arc::new(credential_store),
-      || create_sources(selected_platforms),
+      || create_sources(selected_platforms(games)),
       create_sender,
    )
    .await
@@ -146,4 +154,25 @@ async fn wait_for_shutdown() -> io::Result<()> {
    }
    #[cfg(not(unix))]
    signal::ctrl_c().await
+}
+
+#[cfg(test)]
+mod tests {
+   use super::*;
+
+   #[test]
+   fn platform_selection_is_unique_within_and_across_games() {
+      let games = [
+         GameConfig {
+            name:      String::from("First game"),
+            platforms: vec![Platform::Steam, Platform::Steam],
+         },
+         GameConfig {
+            name:      String::from("Second game"),
+            platforms: vec![Platform::Steam],
+         },
+      ];
+      assert_eq!(selected_platforms(&games), HashSet::from([Platform::Steam]));
+      assert!(selected_platforms(&[]).is_empty());
+   }
 }

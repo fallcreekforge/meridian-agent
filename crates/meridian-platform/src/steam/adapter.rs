@@ -78,10 +78,6 @@ pub trait SteamDestination: Send + Sync {
    async fn committed_watermark(&self) -> Result<Option<u64>, DestinationWatermarkError>;
 }
 
-pub(crate) fn create_source() -> Result<Box<dyn Producer>, SteamError> {
-   Err(SteamError::CollectionUnavailable)
-}
-
 /// A Steam platform source with an injected client and store handles.
 pub struct SteamSource {
    client:          Box<dyn SteamClient>,
