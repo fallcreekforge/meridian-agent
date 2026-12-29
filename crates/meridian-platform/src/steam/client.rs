@@ -1,4 +1,8 @@
-use std::time::Duration;
+use std::{
+   fmt,
+   marker::PhantomData,
+   time::Duration,
+};
 
 use async_trait::async_trait;
 use meridian_credential_store::{
@@ -14,7 +18,15 @@ use reqwest::{
    header::HeaderValue,
    redirect,
 };
-use serde::Deserialize;
+use serde::{
+   Deserialize,
+   Deserializer,
+   de::{
+      MapAccess,
+      Visitor,
+      value::MapAccessDeserializer,
+   },
+};
 use thiserror::Error;
 
 use super::adapter::SteamError;
@@ -98,15 +110,61 @@ impl SteamClient for SteamWebApiClient {
    }
 }
 
+// Serde also accepts positional arrays for derived structs. Only pass maps
+// to the derived decoder so it still checks duplicate and missing fields.
+struct JsonObject<T>(T);
+
+impl<'de, T> Deserialize<'de> for JsonObject<T>
+where
+   T: Deserialize<'de>,
+{
+   fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+   where
+      D: Deserializer<'de>,
+   {
+      struct ObjectVisitor<T>(PhantomData<T>);
+
+      impl<'de, T> Visitor<'de> for ObjectVisitor<T>
+      where
+         T: Deserialize<'de>,
+      {
+         type Value = T;
+
+         fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a JSON object")
+         }
+
+         fn visit_map<A>(self, map: A) -> Result<T, A::Error>
+         where
+            A: MapAccess<'de>,
+         {
+            T::deserialize(MapAccessDeserializer::new(map))
+         }
+      }
+
+      deserializer
+         .deserialize_map(ObjectVisitor(PhantomData))
+         .map(Self)
+   }
+}
+
 #[derive(Deserialize)]
 struct GetChangedDatesForPartnerResponse {
-   response: ChangedDatesPayload,
+   response: JsonObject<ChangedDatesPayload>,
 }
 
 #[derive(Deserialize)]
 struct ChangedDatesPayload {
+   #[serde(default, deserialize_with = "present_dates")]
    dates:                Option<Vec<String>>,
    result_highwatermark: String,
+}
+
+fn present_dates<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
+where
+   D: Deserializer<'de>,
+{
+   Vec::deserialize(deserializer).map(Some)
 }
 
 async fn decode_changed_dates(
@@ -122,19 +180,19 @@ async fn decode_changed_dates(
          _ => SteamClientError::Rejected,
       });
    }
-   let changes = response
-      .json::<GetChangedDatesForPartnerResponse>()
+   let JsonObject(body) = response
+      .json::<JsonObject<GetChangedDatesForPartnerResponse>>()
       .await
-      .map_err(|_| SteamClientError::InvalidResponse)?
-      .response;
+      .map_err(|_| SteamClientError::InvalidResponse)?;
+   let JsonObject(changes) = body.response;
    let result_highwatermark = changes
       .result_highwatermark
       .parse()
       .map_err(|_| SteamClientError::InvalidResponse)?;
-   // An omitted list is unambiguous only when Steam confirms no change.
+   // A lower watermark must reach the adapter's regression check.
    let dates = match changes.dates {
       Some(dates) => dates,
-      None if result_highwatermark == requested => Vec::new(),
+      None if result_highwatermark <= requested => Vec::new(),
       None => return Err(SteamClientError::InvalidResponse),
    };
    Ok(ChangedDates {
@@ -191,6 +249,7 @@ mod tests {
    async fn errors_and_incomplete_responses_cannot_become_empty_successes() {
       for body in [
          "SYNTHETIC_INVALID_BODY",
+         r#"{"response":{"dates":[],"dates":[],"result_highwatermark":"0"}}"#,
          r#"{"response":{"dates":[]}}"#,
          r#"{"response":{"dates":[],"result_highwatermark":"18446744073709551616"}}"#,
          r#"{"response":{"result_highwatermark":"10"}}"#,
@@ -207,5 +266,164 @@ mod tests {
             .unwrap();
          decode_changed_dates(response.into(), 0).await.unwrap_err();
       }
+   }
+}
+
+#[cfg(test)]
+mod poll_tests {
+   use std::{
+      env,
+      fs,
+      process,
+   };
+
+   use meridian_credential_store::{
+      CredentialKey,
+      CredentialStore,
+   };
+   use meridian_store::{
+      BatchOutcome,
+      BatchProcessHandler,
+      BatchProcessType,
+      Outbox,
+      Platform,
+      SqliteSteamIngest,
+      SteamIngest as _,
+   };
+
+   use super::*;
+   use crate::{
+      Producer as _,
+      ProducerContext,
+      steam::{
+         DestinationWatermarkError,
+         SteamDestination,
+         SteamSource,
+      },
+   };
+
+   struct FixtureClient(&'static str);
+
+   #[async_trait]
+   impl SteamClient for FixtureClient {
+      async fn get_changed_dates_for_partner(
+         &self,
+         _key: &SecretString,
+         highwatermark: u64,
+      ) -> Result<ChangedDates, SteamClientError> {
+         assert_eq!(highwatermark, 42);
+         decode_changed_dates(http::Response::new(self.0).into(), highwatermark).await
+      }
+   }
+
+   struct Credentials(SecretString);
+
+   impl CredentialStore for Credentials {
+      fn get(&self, key: CredentialKey) -> &SecretString {
+         assert_eq!(key, CredentialKey::SteamFinancial);
+         &self.0
+      }
+   }
+
+   struct EmptyDestination;
+
+   #[async_trait]
+   impl SteamDestination for EmptyDestination {
+      async fn committed_watermark(&self) -> Result<Option<u64>, DestinationWatermarkError> {
+         Ok(None)
+      }
+   }
+
+   #[tokio::test]
+   async fn poll_records_decoded_response_outcomes_without_advancing_the_checkpoint() {
+      let path = env::temp_dir().join(format!("meridian-steam-responses-{}.db", process::id()));
+      fs::File::create_new(&path).unwrap();
+      let outbox = Outbox::open(&path).await.unwrap();
+      let mut transaction = outbox.begin_write().await.unwrap();
+      let batch = BatchProcessHandler
+         .open_batch_process(
+            &mut transaction,
+            Platform::Steam,
+            BatchProcessType::FinancialIngestion,
+         )
+         .await
+         .unwrap();
+      sqlx::query(
+         "INSERT INTO steam_partner_highwatermark (batch_process_id, value) VALUES (?1, '42')",
+      )
+      .bind(batch)
+      .execute(&mut *transaction)
+      .await
+      .unwrap();
+      BatchProcessHandler
+         .close_batch_process(&mut transaction, batch, BatchOutcome::Successful)
+         .await
+         .unwrap();
+      transaction.commit().await.unwrap();
+
+      let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+      let invalid = Some("STEAM_INVALID_RESPONSE");
+      let regression = Some("STEAM_WATERMARK_REGRESSION");
+      let mut last_batch = batch;
+      for (body, code) in [
+         (
+            r#"{"response":{"dates":null,"result_highwatermark":"42"}}"#,
+            invalid,
+         ),
+         (r#"{"response":[[],"42"]}"#, invalid),
+         (r#"[[[],"42"]]"#, invalid),
+         (r#"[{"dates":[],"result_highwatermark":"42"}]"#, invalid),
+         (r#"{"response":{"result_highwatermark":"43"}}"#, invalid),
+         (r#"{"response":{"result_highwatermark":"41"}}"#, regression),
+         (
+            r#"{"response":{"dates":[],"result_highwatermark":"41"}}"#,
+            regression,
+         ),
+         (r#"{"response":{"result_highwatermark":"42"}}"#, None),
+      ] {
+         let steam = SteamSource::builder()
+            .client(Box::new(FixtureClient(body)))
+            .destination(Box::new(EmptyDestination))
+            .ingest(Box::new(SqliteSteamIngest))
+            .batch_processes(BatchProcessHandler)
+            .build();
+         let result = steam
+            .poll(ProducerContext::new(&credentials, &outbox))
+            .await;
+         let status = if code.is_some() {
+            "failed"
+         } else {
+            "successful_no_change"
+         };
+         assert_eq!(result.is_err(), code.is_some(), "{body}");
+         let mut connection = outbox.connection().await.unwrap();
+         let rows: Vec<(i64, String, Option<String>)> = sqlx::query_as(
+            "SELECT b.batch_process_id, s.name, e.error_code
+             FROM mer_batch_process AS b
+             JOIN mer_batch_process_status AS s USING (batch_process_status_id)
+             LEFT JOIN mer_batch_process_error AS link USING (batch_process_id)
+             LEFT JOIN mer_error AS e USING (error_id)
+             WHERE b.batch_process_id > ?1 AND b.process_end IS NOT NULL",
+         )
+         .bind(last_batch)
+         .fetch_all(&mut *connection)
+         .await
+         .unwrap();
+         let [(id, stored_status, stored_code)]: [_; 1] =
+            rows.try_into().expect("one closed batch");
+         last_batch = id;
+         assert_eq!(stored_status, status, "{body}");
+         assert_eq!(stored_code.as_deref(), code, "{body}");
+         assert_eq!(
+            SqliteSteamIngest
+               .committed_watermark(&mut connection)
+               .await
+               .unwrap(),
+            Some(42),
+            "{body}"
+         );
+      }
+      drop(outbox);
+      let _ = fs::remove_file(path);
    }
 }

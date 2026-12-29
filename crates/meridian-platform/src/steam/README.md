@@ -86,6 +86,11 @@ for a single Steam partner per installation. Use the same scope for changed date
 detailed sales. Before enabling view grants, establish a checkpoint for the expanded scope.
 Reusing the narrower checkpoint could skip historical dates visible through grants.
 
+Meridian requires JSON objects at the root and in `response`. If present, `dates` must
+be an array of strings. An omitted list means no changes only when the watermark is
+unchanged. A lower watermark signals a regression even if the list is omitted. An
+advancing watermark requires an explicit list.
+
 ```http
 GET /IPartnerFinancialsService/GetChangedDatesForPartner/v001/?key=SYNTHETIC_FINANCIAL_KEY&highwatermark=0&include_view_grants=false HTTP/1.1
 Host: partner.steam-api.com
