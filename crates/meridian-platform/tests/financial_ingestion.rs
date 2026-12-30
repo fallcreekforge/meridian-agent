@@ -35,6 +35,7 @@ use meridian_platform::{
 use meridian_store::{
    BatchOutcome,
    BatchProcessHandler,
+   BatchProcessIdentity,
    BatchProcessType,
    Ingest,
    MessageId,
@@ -69,11 +70,12 @@ struct FixedWatermark(u64);
 
 #[async_trait]
 impl Ingest for FixedWatermark {
-   async fn enqueue_message(
+   async fn enqueue_messages(
       &self,
       _transaction: &mut SqliteTransaction<'_>,
-      _source_batch_process_id: i64,
-   ) -> Result<MessageId, OutboxError> {
+      _batch: BatchProcessIdentity,
+      _names: &HashSet<String>,
+   ) -> Result<Vec<MessageId>, OutboxError> {
       panic!("An unchanged watermark must not enqueue a message")
    }
 }
@@ -85,6 +87,16 @@ impl SteamIngest for FixedWatermark {
       _connection: &mut sqlx::SqliteConnection,
    ) -> Result<Option<u64>, OutboxError> {
       Ok(Some(self.0))
+   }
+
+   async fn insert_watermark(
+      &self,
+      _transaction: &mut SqliteTransaction<'_>,
+      _batch_process_id: i64,
+      _previous: u64,
+      _next: u64,
+   ) -> Result<(), OutboxError> {
+      panic!("An unchanged watermark must not advance")
    }
 
    async fn replace_sales_date(
@@ -180,15 +192,18 @@ async fn checkpoint(outbox: &Outbox, value: &str, outcome: Option<BatchOutcome<'
       )
       .await
       .unwrap();
-   sqlx::query("INSERT INTO steam_partner_highwatermark (batch_process_id, value) VALUES (?1, ?2)")
-      .bind(batch)
-      .bind(value)
-      .execute(&mut *transaction)
-      .await
-      .unwrap();
+   sqlx::query(
+      "INSERT INTO steam_partner_highwatermark (batch_process_id, previous_value, value) VALUES \
+       (?1, '0', ?2)",
+   )
+   .bind(batch.id)
+   .bind(value)
+   .execute(&mut *transaction)
+   .await
+   .unwrap();
    if let Some(outcome) = outcome {
       BatchProcessHandler
-         .close_batch_process(&mut transaction, batch, outcome)
+         .close_batch_process(&mut transaction, batch.id, outcome)
          .await
          .unwrap();
    }
@@ -279,11 +294,23 @@ async fn a_fresh_installation_can_resume_at_the_destination_and_close_without_ch
    );
 }
 
+async fn register(outbox: &Outbox) {
+   sqlx::raw_sql(
+      "INSERT INTO mer_agent_registration VALUES (1, 'synthetic', \
+       '00000000-0000-4000-8000-000000000001');
+       INSERT INTO mer_application (steam_app_id, steam_app_name) VALUES (42, 'Synthetic game');",
+   )
+   .execute(&mut *outbox.connection().await.unwrap())
+   .await
+   .unwrap();
+}
+
 #[tokio::test]
-async fn changed_dates_share_one_financial_batch_and_leave_the_checkpoint_intact() {
+async fn changed_dates_commit_with_the_checkpoint_and_outbox() {
    let (_database, outbox) = Database::open("multiple-dates").await;
    let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
-   let names = HashSet::new();
+   register(&outbox).await;
+   let names = HashSet::from([String::from("Synthetic game")]);
    checkpoint(&outbox, "42", Some(BatchOutcome::Successful)).await;
    let dates = &[
       "2025/05/04",
@@ -292,13 +319,10 @@ async fn changed_dates_share_one_financial_batch_and_leave_the_checkpoint_intact
       "2025/05/07",
       "2025/05/08",
    ];
-   let result = source(Ok(None), Some(42), Some(43), dates)
+   source(Ok(Some(44)), Some(44), Some(u64::MAX), dates)
       .poll(ProducerContext::new(&credentials, &outbox, &names))
-      .await;
-   assert!(matches!(
-      result,
-      Err(ProducerError::Steam(SteamError::CollectionUnavailable))
-   ));
+      .await
+      .unwrap();
    let mut connection = outbox.connection().await.unwrap();
    let counts: (i64, i64, i64) = sqlx::query_as(
       "SELECT (SELECT count(*) FROM mer_batch_process),
@@ -308,14 +332,60 @@ async fn changed_dates_share_one_financial_batch_and_leave_the_checkpoint_intact
    .fetch_one(&mut *connection)
    .await
    .unwrap();
-   assert_eq!(counts, (2, 1, 0));
+   assert_eq!(counts, (2, 2, 1));
+   let (previous, dates, clears): (String, i64, i64) = sqlx::query_as(
+      "SELECT w.previous_value, (SELECT count(*) FROM steam_collected_date
+                                   WHERE batch_process_id = w.batch_process_id),
+              json_array_length(m.payload, '$.payload.steam_financials.applications[0].dates')
+       FROM steam_partner_highwatermark w JOIN mer_outbox_message m
+         ON w.batch_process_id = m.source_batch_process_id",
+   )
+   .fetch_one(&mut *connection)
+   .await
+   .unwrap();
+   assert_eq!((previous.as_str(), dates, clears), ("44", 5, 5));
    assert_eq!(
       SqliteSteamIngest
          .committed_watermark(&mut connection)
          .await
          .unwrap(),
-      Some(42)
+      Some(u64::MAX)
    );
+}
+
+#[tokio::test]
+async fn unresolved_scope_rolls_back_date_replacement_and_fails_the_batch() {
+   let (_database, outbox) = Database::open("unresolved").await;
+   register(&outbox).await;
+   checkpoint(&outbox, "42", Some(BatchOutcome::Successful)).await;
+   sqlx::query(
+      "INSERT INTO steam_detailed_sales_result (application_id, batch_process_id, date)
+                VALUES (1, 1, '2025-05-04')",
+   )
+   .execute(&mut *outbox.connection().await.unwrap())
+   .await
+   .unwrap();
+   let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+   let names = HashSet::from([String::from("Unknown game")]);
+   let result = source(Ok(None), Some(42), Some(43), &["2025/05/04"])
+      .poll(ProducerContext::new(&credentials, &outbox, &names))
+      .await;
+   assert!(matches!(
+      result,
+      Err(ProducerError::Steam(SteamError::UnrecognizedGame))
+   ));
+   let state: (i64, i64, i64, i64, String) = sqlx::query_as(
+      "SELECT (SELECT count(*) FROM steam_collected_date),
+              (SELECT count(*) FROM steam_partner_highwatermark),
+              (SELECT count(*) FROM mer_outbox_message),
+              (SELECT count(*) FROM steam_detailed_sales_result WHERE batch_process_id = 1),
+              e.error_code FROM mer_batch_process_error JOIN mer_error e USING (error_id)
+       WHERE batch_process_id = 2",
+   )
+   .fetch_one(&mut *outbox.connection().await.unwrap())
+   .await
+   .unwrap();
+   assert_eq!(state, (0, 1, 0, 1, String::from("STEAM_UNRECOGNIZED_GAME")));
 }
 
 #[tokio::test]
@@ -327,12 +397,12 @@ async fn failures_end_the_batch_and_link_a_safe_error_without_advancing() {
       (
          None,
          source(Ok(None), Some(0), Some(10), &["2025/05/04"]),
-         "STEAM_COLLECTION_UNAVAILABLE",
+         "STEAM_AGENT_NOT_REGISTERED",
       ),
       (
          None,
          source(Ok(None), Some(0), Some(u64::MAX), &[]),
-         "STEAM_COLLECTION_UNAVAILABLE",
+         "STEAM_AGENT_NOT_REGISTERED",
       ),
       (
          None,
@@ -371,10 +441,10 @@ async fn failures_end_the_batch_and_link_a_safe_error_without_advancing() {
       let context = ProducerContext::new(&credentials, &outbox, &names);
       let error = steam.poll(context).await.unwrap_err();
       assert!(matches!(error, ProducerError::Steam(_)));
-      if code == "STEAM_COLLECTION_UNAVAILABLE" {
+      if code == "STEAM_AGENT_NOT_REGISTERED" {
          assert!(matches!(
             error,
-            ProducerError::Steam(SteamError::CollectionUnavailable)
+            ProducerError::Steam(SteamError::Persistence(OutboxError::AgentNotRegistered))
          ));
       }
       let (stored, message): (String, String) = sqlx::query_as(

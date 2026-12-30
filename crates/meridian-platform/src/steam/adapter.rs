@@ -9,11 +9,14 @@ use futures_util::{
 use meridian_credential_store::CredentialKey;
 use meridian_store::{
    BatchOutcome,
+   BatchProcessError,
    BatchProcessHandler,
+   BatchProcessIdentity,
    BatchProcessType,
    OutboxError,
    Platform,
    SteamIngest,
+   SteamSalesDate,
 };
 use thiserror::Error;
 
@@ -34,8 +37,10 @@ const MAX_CONCURRENT_DATES: usize = 4;
 
 #[derive(Debug, Error)]
 pub enum SteamError {
-   #[error("Steam collection is unavailable.")]
-   CollectionUnavailable,
+   #[error("Could not persist the Steam financial batch.")]
+   Persistence(#[source] OutboxError),
+   #[error("Could not finalize the Steam financial batch.")]
+   Finalization(#[source] BatchProcessError),
    #[error("Could not initialize the Steam HTTP client.")]
    ClientInitialization(#[source] reqwest::Error),
    #[error("Unrecognized game listed in configuration file")]
@@ -72,7 +77,10 @@ impl SteamError {
          Self::CursorRegression => "STEAM_CURSOR_REGRESSION",
          Self::ConflictingLookup => "STEAM_CONFLICTING_LOOKUP",
          Self::MissingSalesApplication => "STEAM_MISSING_SALES_APPLICATION",
-         Self::CollectionUnavailable => "STEAM_COLLECTION_UNAVAILABLE",
+         Self::Persistence(OutboxError::EnvelopeTooLarge) => "STEAM_ENVELOPE_TOO_LARGE",
+         Self::Persistence(OutboxError::AgentNotRegistered) => "STEAM_AGENT_NOT_REGISTERED",
+         Self::Persistence(_) => "STEAM_PERSISTENCE_FAILED",
+         Self::Finalization(_) => "STEAM_FINALIZATION_FAILED",
          Self::ClientInitialization(_) => "STEAM_CLIENT_INITIALIZATION",
          Self::UnrecognizedGame => "STEAM_UNRECOGNIZED_GAME",
       }
@@ -94,6 +102,12 @@ pub trait SteamDestination: Send + Sync {
    /// Return `Ok(None)` only when the destination confirms no checkpoint
    /// exists.
    async fn committed_watermark(&self) -> Result<Option<u64>, DestinationWatermarkError>;
+}
+
+struct FinancialCollection {
+   previous: u64,
+   next:     u64,
+   dates:    Vec<SteamSalesDate>,
 }
 
 /// A Steam platform source with an injected client and store handles.
@@ -124,7 +138,10 @@ impl SteamSource {
       }
    }
 
-   async fn collect_financial_data(&self, context: &ProducerContext<'_>) -> Result<(), SteamError> {
+   async fn collect_financial_data(
+      &self,
+      context: &ProducerContext<'_>,
+   ) -> Result<Option<FinancialCollection>, SteamError> {
       let meridian = self.meridian_watermark(context).await?;
       let key = context.credential_store.get(CredentialKey::SteamFinancial);
       let changes = self
@@ -132,7 +149,7 @@ impl SteamSource {
          .get_changed_dates_for_partner(key, meridian)
          .await?;
       match changes.result_highwatermark.cmp(&meridian) {
-         Ordering::Equal if changes.dates.is_empty() => Ok(()),
+         Ordering::Equal if changes.dates.is_empty() => Ok(None),
          Ordering::Equal => Err(SteamClientError::InvalidResponse.into()),
          Ordering::Less => {
             Err(SteamError::WatermarkRegression {
@@ -141,7 +158,7 @@ impl SteamSource {
             })
          },
          Ordering::Greater => {
-            collect_changed_dates(changes.dates, |date| {
+            let mut dates = collect_changed_dates(changes.dates, |date| {
                async move {
                   collect_detailed_sales(self.client.as_ref(), key, date)
                      .await?
@@ -149,9 +166,14 @@ impl SteamSource {
                }
             })
             .await?;
-            // An advanced checkpoint requires atomic finalization, even for
-            // zero dates.
-            Err(SteamError::CollectionUnavailable)
+            // Keep application name resolution independent of request
+            // completion order.
+            dates.sort_unstable_by(|left, right| left.date.cmp(&right.date));
+            Ok(Some(FinancialCollection {
+               previous: meridian,
+               next: changes.result_highwatermark,
+               dates,
+            }))
          },
       }
    }
@@ -177,9 +199,63 @@ impl SteamSource {
       }
    }
 
+   async fn finalize_financial_data(
+      &self,
+      context: &ProducerContext<'_>,
+      batch: BatchProcessIdentity,
+      collection: Option<FinancialCollection>,
+   ) -> Result<(), SteamError> {
+      let mut transaction = context
+         .begin_write()
+         .await
+         .map_err(SteamError::Persistence)?;
+      let outcome = if let Some(collection) = collection {
+         for date in collection.dates {
+            self
+               .ingest
+               .replace_sales_date(&mut transaction, batch.id, &date)
+               .await
+               .map_err(SteamError::Persistence)?;
+         }
+         self
+            .ingest
+            .insert_watermark(
+               &mut transaction,
+               batch.id,
+               collection.previous,
+               collection.next,
+            )
+            .await
+            .map_err(SteamError::Persistence)?;
+         self
+            .ingest
+            .enqueue_messages(&mut transaction, batch, context.application_names)
+            .await
+            .map_err(|error| {
+               match error {
+                  OutboxError::UnresolvedSteamApplication => SteamError::UnrecognizedGame,
+                  other => SteamError::Persistence(other),
+               }
+            })?;
+         BatchOutcome::Successful
+      } else {
+         BatchOutcome::SuccessfulNoChange
+      };
+      self
+         .batch_processes
+         .close_batch_process(&mut transaction, batch.id, outcome)
+         .await
+         .map_err(SteamError::Finalization)?;
+      transaction
+         .commit()
+         .await
+         .map_err(OutboxError::from)
+         .map_err(SteamError::Persistence)
+   }
+
    async fn financial_ingestion(&self, context: &ProducerContext<'_>) -> Result<(), ProducerError> {
       let mut transaction = context.begin_write().await?;
-      let batch_process_id = self
+      let batch = self
          .batch_processes
          .open_batch_process(
             &mut transaction,
@@ -189,25 +265,29 @@ impl SteamSource {
          .await?;
       transaction.commit().await.map_err(OutboxError::from)?;
 
-      let result = self.collect_financial_data(context).await;
-      let message;
-      let outcome = match result {
-         Ok(()) => BatchOutcome::SuccessfulNoChange,
-         Err(ref error) => {
-            message = error.to_string();
-            BatchOutcome::Failed {
-               code:    error.code(),
-               message: &message,
-            }
+      let result = match self.collect_financial_data(context).await {
+         Ok(collection) => {
+            self
+               .finalize_financial_data(context, batch, collection)
+               .await
          },
+         Err(error) => Err(error),
       };
-      let mut transaction = context.begin_write().await?;
-      self
-         .batch_processes
-         .close_batch_process(&mut transaction, batch_process_id, outcome)
-         .await?;
-      transaction.commit().await.map_err(OutboxError::from)?;
-      result.map_err(ProducerError::from)
+      if let Err(error) = result {
+         // Any failed finalization transaction has dropped and rolled back.
+         let mut transaction = context.begin_write().await?;
+         let outcome = BatchOutcome::Failed {
+            code:    error.code(),
+            message: &error.to_string(),
+         };
+         self
+            .batch_processes
+            .close_batch_process(&mut transaction, batch.id, outcome)
+            .await?;
+         transaction.commit().await.map_err(OutboxError::from)?;
+         return Err(error.into());
+      }
+      Ok(())
    }
 }
 

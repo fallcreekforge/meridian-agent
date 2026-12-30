@@ -7,6 +7,7 @@ use crate::{
 };
 
 mod adapter;
+mod envelopes;
 mod queries;
 mod sales;
 
@@ -26,6 +27,15 @@ pub trait SteamIngest: Ingest {
       &self,
       connection: &mut sqlx::SqliteConnection,
    ) -> Result<Option<u64>, OutboxError>;
+
+   /// Store the discovery range alongside the complete collection.
+   async fn insert_watermark(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+      batch_process_id: i64,
+      previous: u64,
+      next: u64,
+   ) -> Result<(), OutboxError>;
 
    /// Replace the complete partner date and record its count, including zero.
    /// Roll back the caller's transaction if any date or finalization step

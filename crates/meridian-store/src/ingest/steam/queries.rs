@@ -1,16 +1,24 @@
 use std::collections::{
    HashMap,
+   HashSet,
    hash_map::Entry,
 };
 
 use sqlx::{
    QueryBuilder,
+   Row as _,
    Sqlite,
+   sqlite::SqliteRow,
 };
 
 use super::SteamSalesDate;
 use crate::{
+   BatchProcessIdentity,
+   FinancialRecordV1,
+   GameV1,
    OutboxError,
+   Platform,
+   PlatformGameId,
    SqliteTransaction,
 };
 
@@ -160,18 +168,196 @@ pub(super) async fn replace_sales_date(
    Ok(())
 }
 
-pub(super) async fn games_for_batch(
+pub(super) async fn insert_watermark(
    transaction: &mut SqliteTransaction<'_>,
-   batch_process_id: i64,
-) -> Result<Vec<(i64, Option<i64>, Option<String>)>, sqlx::Error> {
-   sqlx::query_as(
-      "SELECT DISTINCT a.application_id, a.steam_app_id, a.steam_app_name
-       FROM steam_detailed_sales_result AS sales
-       JOIN mer_application AS a USING (application_id)
-       WHERE sales.batch_process_id = ?1
+   batch_id: i64,
+   previous: u64,
+   next: u64,
+) -> Result<(), OutboxError> {
+   if previous >= next {
+      return Err(OutboxError::InvalidSteamWatermark);
+   }
+   sqlx::query(
+      "INSERT INTO steam_partner_highwatermark (batch_process_id, previous_value, value)
+       VALUES (?1, ?2, ?3)",
+   )
+   .bind(batch_id)
+   .bind(previous.to_string())
+   .bind(next.to_string())
+   .execute(&mut **transaction)
+   .await?;
+   Ok(())
+}
+
+pub(super) async fn batch_range(
+   transaction: &mut SqliteTransaction<'_>,
+   batch: BatchProcessIdentity,
+) -> Result<(u64, u64), OutboxError> {
+   let (previous, next): (String, String) = sqlx::query_as(
+      "SELECT w.previous_value, w.value FROM steam_partner_highwatermark AS w
+       JOIN mer_batch_process AS b USING (batch_process_id)
+       JOIN mer_batch_process_status AS s USING (batch_process_status_id)
+       JOIN mer_batch_process_type AS t USING (batch_process_type_id)
+       JOIN mer_platform AS p USING (platform_id)
+       WHERE b.batch_process_id = ?1 AND b.batch_process_uuid = ?2
+         AND p.name = 'steam' AND t.name = 'financial_ingestion'
+         AND s.name = 'open' AND b.process_end IS NULL
+         AND NOT EXISTS (SELECT 1 FROM mer_outbox_message WHERE source_batch_process_id = ?1)",
+   )
+   .bind(batch.id)
+   .bind(batch.uuid.as_bytes().as_slice())
+   .fetch_one(&mut **transaction)
+   .await?;
+   match (previous.parse(), next.parse()) {
+      (Ok(start), Ok(end)) if start < end => Ok((start, end)),
+      _ => Err(OutboxError::InvalidSteamWatermark),
+   }
+}
+
+pub(super) async fn configured_games(
+   transaction: &mut SqliteTransaction<'_>,
+   names: &HashSet<String>,
+) -> Result<Vec<(i64, GameV1)>, OutboxError> {
+   let games: Vec<(i64, Option<i64>, String)> = sqlx::query_as(
+      "SELECT a.application_id, a.steam_app_id, a.steam_app_name
+       FROM mer_application AS a JOIN json_each(?1) AS names ON names.value = a.steam_app_name
+       GROUP BY a.steam_app_name HAVING COUNT(*) = 1
        ORDER BY a.steam_app_id",
    )
-   .bind(batch_process_id)
+   .bind(serde_json::to_string(names)?)
    .fetch_all(&mut **transaction)
-   .await
+   .await?;
+   if games.is_empty() || games.len() != names.len() {
+      return Err(OutboxError::UnresolvedSteamApplication);
+   }
+   games
+      .into_iter()
+      .map(|(local_id, app_id, name)| {
+         let id = app_id
+            .and_then(|id| u32::try_from(id).ok())
+            .filter(|id| *id != 0)
+            .ok_or(OutboxError::UnresolvedSteamApplication)?;
+         Ok((local_id, GameV1 {
+            platform: Platform::Steam,
+            platform_game_id: PlatformGameId::new(id.to_string()),
+            name,
+         }))
+      })
+      .collect()
+}
+
+/// Verify partner-wide counts before any application filtering can imply a
+/// clear.
+pub(super) async fn collected_dates(
+   transaction: &mut SqliteTransaction<'_>,
+   batch_id: i64,
+) -> Result<Vec<String>, OutboxError> {
+   let dates: Vec<(String, Option<i64>, i64)> = sqlx::query_as(
+      "WITH collected AS (
+           SELECT date, record_count FROM steam_collected_date WHERE batch_process_id = ?1
+       ), sales AS (
+           SELECT date, COUNT(*) AS actual FROM steam_detailed_sales_result
+           WHERE batch_process_id = ?1 GROUP BY date
+       )
+       SELECT date, record_count, COALESCE(actual, 0)
+       FROM collected FULL JOIN sales USING (date) ORDER BY date",
+   )
+   .bind(batch_id)
+   .fetch_all(&mut **transaction)
+   .await?;
+   dates
+      .into_iter()
+      .map(|(date, expected, actual)| {
+         (expected == Some(actual))
+            .then_some(date)
+            .ok_or(OutboxError::IncompleteSteamCollection)
+      })
+      .collect()
+}
+
+pub(super) async fn sales_by_date(
+   transaction: &mut SqliteTransaction<'_>,
+   batch_id: i64,
+   application_id: i64,
+) -> Result<HashMap<String, Vec<FinancialRecordV1>>, OutboxError> {
+   let rows = sqlx::query(
+      "SELECT date, partnerid, partner_name, line_item_type, package_id, package_name, bundle_id,
+              bundle_name, app_id, app_name, game_item_id, game_item_description,
+              game_item_category, package_sale_type, key_request_id, game_code_id,
+              game_code_description,
+              territory_code_id, territory_code_description, platform, country_code, country_name,
+              region, base_price, sale_price, currency, combined_discount_id,
+              combined_discount_name, total_discount_percentage, discounts_json,
+              gross_units_sold, gross_units_returned,
+              gross_sales_usd, gross_returns_usd, net_tax_usd, gross_units_activated,
+              view_grant_partnerid, view_grant_partner_name, net_units_sold, net_sales_usd,
+              avg_sale_price_usd, primary_appid, primary_app_name, additional_revenue_share_tier
+       FROM steam_detailed_sales_result
+       WHERE batch_process_id = ?1 AND application_id = ?2
+       ORDER BY date, detailed_sales_result_id",
+   )
+   .bind(batch_id)
+   .bind(application_id)
+   .fetch_all(&mut **transaction)
+   .await?;
+   let mut by_date = HashMap::<String, Vec<FinancialRecordV1>>::new();
+   for row in rows {
+      by_date
+         .entry(row.try_get("date")?)
+         .or_default()
+         .push(financial_record(&row)?);
+   }
+   Ok(by_date)
+}
+
+fn financial_record(row: &SqliteRow) -> Result<FinancialRecordV1, OutboxError> {
+   Ok(FinancialRecordV1 {
+      partnerid:                     row.try_get("partnerid")?,
+      partner_name:                  row.try_get("partner_name")?,
+      line_item_type:                row.try_get("line_item_type")?,
+      package_id:                    row.try_get("package_id")?,
+      package_name:                  row.try_get("package_name")?,
+      bundle_id:                     row.try_get("bundle_id")?,
+      bundle_name:                   row.try_get("bundle_name")?,
+      app_id:                        row.try_get("app_id")?,
+      app_name:                      row.try_get("app_name")?,
+      game_item_id:                  row.try_get("game_item_id")?,
+      game_item_description:         row.try_get("game_item_description")?,
+      game_item_category:            row.try_get("game_item_category")?,
+      package_sale_type:             row.try_get("package_sale_type")?,
+      key_request_id:                row.try_get("key_request_id")?,
+      game_code_id:                  row.try_get("game_code_id")?,
+      game_code_description:         row.try_get("game_code_description")?,
+      territory_code_id:             row.try_get("territory_code_id")?,
+      territory_code_description:    row.try_get("territory_code_description")?,
+      platform:                      row.try_get("platform")?,
+      country_code:                  row.try_get("country_code")?,
+      country_name:                  row.try_get("country_name")?,
+      region:                        row.try_get("region")?,
+      base_price:                    row.try_get("base_price")?,
+      sale_price:                    row.try_get("sale_price")?,
+      currency:                      row.try_get("currency")?,
+      combined_discount_id:          row.try_get("combined_discount_id")?,
+      combined_discount_name:        row.try_get("combined_discount_name")?,
+      total_discount_percentage:     row.try_get("total_discount_percentage")?,
+      discounts:                     row
+         .try_get::<Option<&str>, _>("discounts_json")?
+         .map(serde_json::from_str)
+         .transpose()
+         .map_err(OutboxError::SteamDiscountEncoding)?,
+      gross_units_sold:              row.try_get("gross_units_sold")?,
+      gross_units_returned:          row.try_get("gross_units_returned")?,
+      gross_sales_usd:               row.try_get("gross_sales_usd")?,
+      gross_returns_usd:             row.try_get("gross_returns_usd")?,
+      net_tax_usd:                   row.try_get("net_tax_usd")?,
+      gross_units_activated:         row.try_get("gross_units_activated")?,
+      view_grant_partnerid:          row.try_get("view_grant_partnerid")?,
+      view_grant_partner_name:       row.try_get("view_grant_partner_name")?,
+      net_units_sold:                row.try_get("net_units_sold")?,
+      net_sales_usd:                 row.try_get("net_sales_usd")?,
+      avg_sale_price_usd:            row.try_get("avg_sale_price_usd")?,
+      primary_appid:                 row.try_get("primary_appid")?,
+      primary_app_name:              row.try_get("primary_app_name")?,
+      additional_revenue_share_tier: row.try_get("additional_revenue_share_tier")?,
+   })
 }

@@ -437,14 +437,15 @@ mod poll_tests {
          .await
          .unwrap();
       sqlx::query(
-         "INSERT INTO steam_partner_highwatermark (batch_process_id, value) VALUES (?1, '42')",
+         "INSERT INTO steam_partner_highwatermark (batch_process_id, previous_value, value)
+          VALUES (?1, '0', '42')",
       )
-      .bind(batch)
+      .bind(batch.id)
       .execute(&mut *transaction)
       .await
       .unwrap();
       BatchProcessHandler
-         .close_batch_process(&mut transaction, batch, BatchOutcome::Successful)
+         .close_batch_process(&mut transaction, batch.id, BatchOutcome::Successful)
          .await
          .unwrap();
       transaction.commit().await.unwrap();
@@ -453,7 +454,7 @@ mod poll_tests {
       let names = HashSet::new();
       let invalid = Some("STEAM_INVALID_RESPONSE");
       let regression = Some("STEAM_WATERMARK_REGRESSION");
-      let mut last_batch = batch;
+      let mut last_batch = batch.id;
       for (body, code) in [
          (
             r#"{"response":{"dates":null,"result_highwatermark":"42"}}"#,

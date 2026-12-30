@@ -181,7 +181,7 @@ async fn flattened_sales_replace_one_date_and_keep_collection_history() {
       .await
       .unwrap();
    SqliteSteamIngest
-      .replace_sales_date(&mut transaction, batch, &sales)
+      .replace_sales_date(&mut transaction, batch.id, &sales)
       .await
       .unwrap();
    let stored: (String, String, String, String, String, String, i64, i64) = sqlx::query_as(
@@ -227,17 +227,17 @@ async fn flattened_sales_replace_one_date_and_keep_collection_history() {
    .unwrap();
    assert_eq!(activation, (999, "Synthetic request".into(), None));
    SqliteSteamIngest
-      .replace_sales_date(&mut transaction, batch, &empty)
+      .replace_sales_date(&mut transaction, batch.id, &empty)
       .await
       .unwrap_err();
    sales.date = String::from("2025-05-02");
    sales.rows.truncate(1);
    SqliteSteamIngest
-      .replace_sales_date(&mut transaction, batch, &sales)
+      .replace_sales_date(&mut transaction, batch.id, &sales)
       .await
       .unwrap();
    BatchProcessHandler
-      .close_batch_process(&mut transaction, batch, BatchOutcome::Successful)
+      .close_batch_process(&mut transaction, batch.id, BatchOutcome::Successful)
       .await
       .unwrap();
    transaction.commit().await.unwrap();
@@ -253,12 +253,12 @@ async fn flattened_sales_replace_one_date_and_keep_collection_history() {
          .await
          .unwrap();
       SqliteSteamIngest
-         .replace_sales_date(&mut transaction, next, &empty)
+         .replace_sales_date(&mut transaction, next.id, &empty)
          .await
          .unwrap();
       if commit {
          BatchProcessHandler
-            .close_batch_process(&mut transaction, next, BatchOutcome::Successful)
+            .close_batch_process(&mut transaction, next.id, BatchOutcome::Successful)
             .await
             .unwrap();
          transaction.commit().await.unwrap();

@@ -9,7 +9,9 @@ Cloud. These definitions and import sites are the scope of the extraction.
 | `PlatformGameId` | [identifiers.rs](crates/meridian-store/src/types/identifiers.rs) | A game's identifier on an external platform. |
 | `Platform` | [platform.rs](crates/meridian-store/src/types/platform.rs) | A supported platform value used in configuration, collection, and protocol payloads. |
 | `PlatformGame` | [game.rs](crates/meridian-store/src/types/game.rs) | A resolved game identifier and name from platform discovery. |
-| `ProtocolVersion`, `GameV1`, `SyncEnvelopeV1` | [protocol.rs](crates/meridian-store/src/types/protocol.rs) | Version tag, outbound game metadata, and the versioned envelope. |
+| `ProtocolVersion`, `GameV1`, `SyncEnvelopeV1`, `PayloadV1` | [protocol.rs](crates/meridian-store/src/types/protocol.rs) | Version tag, outbound game metadata, sequenced batch envelope and typed payload. |
+| `SteamFinancialsV1`, `ApplicationFinancialsV1`, `DailyFinancialsV1` | [protocol.rs](crates/meridian-store/src/types/protocol.rs) | Checkpoint range and financial changes grouped by application and date. |
+| `FinancialOperationV1`, `FinancialRecordV1`, `DiscountV1` | [protocol.rs](crates/meridian-store/src/types/protocol.rs) | Explicit replacements, fragments and clears with allowlisted records and discount details. |
 
 Move the serialization tests with the envelope definitions. Preserve the version tag, field names,
 identifier encodings, and rejection of unknown fields. Apply the trust-boundary rules to additions

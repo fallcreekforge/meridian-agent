@@ -9,12 +9,17 @@ persistence, platform adapters, and local orchestration. These types live in
 [Architecture: Current state](../../ARCHITECTURE.md#current-state) for shared-type placement
 and implementation status.
 
-`Ingest` defines how a platform queues a batch message. `SteamIngest` extends it with
-partner checkpoint reads and complete sales date replacement. `SqliteSteamIngest` implements both traits. Platform adapters
+`Ingest` defines how a platform queues a batch of messages. `SteamIngest` extends it with
+partner checkpoint reads, writes and complete sales date replacement. `SqliteSteamIngest` implements both traits. Platform adapters
 share a `BatchProcessHandler` for batch lifecycle operations. The public
 `meridian_store::Outbox::begin_write` method starts a SQLite `BEGIN IMMEDIATE` transaction
-for batch operations, ad-hoc SQL, and `Ingest::enqueue_message`. The caller commits or
+for batch operations, ad-hoc SQL, and `Ingest::enqueue_messages`. The caller commits or
 rolls back the transaction as a unit. See the [`Outbox` implementation](src/lib.rs).
+
+`BatchProcessHandler::open_batch_process` returns a `BatchProcessIdentity`. Use `id` for local
+foreign keys and batch closure. The `uuid` field identifies the execution across systems.
+SQLite stores it in `mer_batch_process.batch_process_uuid` as a unique 16-byte UUIDv4.
+Each outbox message receives a separate `MessageId` that stays stable across delivery attempts.
 
 Platform adapters start write transactions through `ProducerContext::begin_write` or
 `SenderContext::begin_write`. Both methods delegate to `Outbox::begin_write`. SQLite operations
@@ -33,9 +38,40 @@ Every replacement covers all applications for the date, independent of the outbo
 
 `Outbox::register_agent` binds a database to the studio and agent IDs supplied by enrollment.
 Repeating the same binding succeeds. A different studio or agent uses a fresh database.
-`SqliteSteamIngest::enqueue_message` builds the V1 payload from the Steam games in the batch's sales
-rows, then stores the envelope with the registered IDs and a new message UUID. Delivery
-attempts reuse the stored envelope.
+
+## Steam financial envelopes
+
+`SqliteSteamIngest::enqueue_messages` accepts the open financial batch identity and the set of
+configured names. Each name must match exactly one local Steam AppID. Missing, ambiguous or
+empty selections fail the transaction. Verify each partner date's sales count against
+`steam_collected_date` before projecting the selected games. The outbound allowlist includes
+flattened financial fields and typed discounts. Local database keys, key request notes,
+credentials and raw platform responses stay out of the envelope.
+
+The V1 Steam payload repeats the requested `previous_highwatermark` and returned `highwatermark`
+as unsigned 64-bit integers. Preserve their full precision. Applications are ordered by Steam
+AppID, dates by Pacific calendar day and records by their collected order. An omitted
+application or date has no effect. A watermark advance with no changed dates carries an
+empty application list.
+
+| Operation | Effect for one application and date |
+| --- | --- |
+| `replace` | Replace the full set with the supplied nonempty records. |
+| `clear` | Remove the full set after a completed collection returned no records for this application. |
+| `replace_fragment` | Concatenate nonempty record lists in `fragment_number` order and replace the full set once. |
+
+Each compact UTF-8 JSON envelope is limited to 1 MiB before compression, including metadata.
+Packing reserves the maximum decimal widths of sequence and count fields. Whole dates move to
+a fresh envelope when needed. Only an oversized application-date is split, at record boundaries,
+with one fragment per envelope. A single record that cannot fit fails the batch.
+
+Delivery attempts reuse the persisted envelope and its `message_id`. Within the registered
+studio and agent, stage the entire `batch_id` before applying any operation. Require contiguous
+one-based `sequence` values through `envelope_count` across the batch and one-based
+`fragment_number` values through `fragment_count` within each fragmented application-date.
+Deduplicate retries and reject conflicting parts, counts, operations or watermark ranges.
+Apply the complete batch and advance the checkpoint atomically only when the destination's
+checkpoint matches the previous watermark. A replay of an applied batch has no effect.
 
 Concrete store implementations keep domain-specific reads, writes, and row projections in
 their `queries.rs` module alongside `mod.rs`. The ingestion handle uses those projections

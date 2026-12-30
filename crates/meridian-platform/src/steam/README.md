@@ -557,8 +557,9 @@ For each changed date, restart its sales cursor at zero;
 continue with `max_id` until it equals the requested cursor. Replace the entire date, including
 deleted rows. Wishlist refreshes cover open dates; closed dates need no repeated retrieval.
 
-Meridian's intended persistence boundary commits replacements, the partner checkpoint, and
-outbox messages atomically. Page results must be complete before advancing that checkpoint.
+Financial ingestion commits replacements, the partner checkpoint, the complete
+[envelope sequence](../../../meridian-store/README.md#steam-financial-envelopes) and successful
+batch closure atomically. Page results must be complete before advancing that checkpoint.
 HTTP failures and decode failures must not become successful empty results.
 Define typed requests, responses, and errors
 when adding methods to `SteamClient`; do not expose an arbitrary endpoint interface.

@@ -381,7 +381,7 @@ mod tests {
             drop(context.connection().await?);
             let mut transaction = context.begin_write().await?;
             let batches = BatchProcessHandler;
-            let batch_id = batches
+            let batch = batches
                .open_batch_process(
                   &mut transaction,
                   Platform::Steam,
@@ -389,7 +389,7 @@ mod tests {
                )
                .await?;
             batches
-               .close_batch_process(&mut transaction, batch_id, BatchOutcome::Successful)
+               .close_batch_process(&mut transaction, batch.id, BatchOutcome::Successful)
                .await?;
             transaction.commit().await.unwrap();
          }

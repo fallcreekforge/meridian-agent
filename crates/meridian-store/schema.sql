@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS mer_application (
 
 CREATE TABLE IF NOT EXISTS mer_batch_process (
     batch_process_id        INTEGER PRIMARY KEY,
+    batch_process_uuid      BLOB NOT NULL UNIQUE CHECK (
+        typeof(batch_process_uuid) = 'blob' AND length(batch_process_uuid) = 16
+    ),
     process_start           TEXT NOT NULL,
     process_end             TEXT,
     batch_process_type_id   INTEGER NOT NULL,
@@ -104,6 +107,7 @@ CREATE TABLE IF NOT EXISTS mer_delivery_state (
 
 CREATE TABLE IF NOT EXISTS steam_partner_highwatermark (
     partner_highwatermark_id INTEGER PRIMARY KEY,
+    previous_value           TEXT NOT NULL,
     value                    TEXT NOT NULL,
 
     batch_process_id         INTEGER NOT NULL UNIQUE,
@@ -200,3 +204,6 @@ ON steam_detailed_sales_result ("date");
 
 CREATE INDEX IF NOT EXISTS steam_sales_by_application_date
 ON steam_detailed_sales_result (application_id, "date");
+
+CREATE INDEX IF NOT EXISTS steam_sales_by_batch_date
+ON steam_detailed_sales_result (batch_process_id, "date");
