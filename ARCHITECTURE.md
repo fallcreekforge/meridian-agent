@@ -58,16 +58,19 @@ status report ───────────► stdout
 The non-secret configuration lists games by name with explicit platforms per game.
 The CLI's `status` command validates configuration and credential loading and reports the
 resolved database path without opening the database, constructing a runtime, or contacting platforms.
-`agent` loads the configured file credential store and passes it to `SyncEngine::open` with the
-resolved database path and factories for the producers and sender. The engine opens the outbox through
+`agent` groups configured game names by platform in a `HashMap<Platform, HashSet<String>>`.
+It passes the map, file credential store, resolved database path, and producer and sender
+factories to `SyncEngine::open`. The engine opens the outbox through
 `Outbox::open_or_create`, which creates the file if needed and checks its permissions on Unix.
 After the outbox opens, the engine invokes the producer factory followed by the sender factory.
 Ctrl+C requests shutdown, as does SIGTERM on Unix. Name-to-ID resolution and collection
 filtering remain planned.
 
-The CLI collects the platforms from all configured games into a `HashSet<Platform>`.
+`SyncEngine` passes the map's keys to the producer factory as a `HashSet<Platform>`.
 `meridian-platform::create_sources` constructs one producer per platform or rejects the
 entire selection if any platform is unavailable. An empty set produces an empty list.
+The engine pairs producers with their names by platform and rejects missing, duplicate,
+or unexpected platforms before creating the sender.
 Steam is the only platform variant and returns `ProducerError::CollectionUnavailable(Platform::Steam)`.
 
 `SyncEngine` supervises a recurring task for each producer and one sender task. Producer tasks
@@ -77,39 +80,55 @@ signal stops recurring work and gives in-flight calls up to five seconds to fini
 unexpected worker exit limits the remaining wait to one second. The engine cancels workers
 that are still running at the deadline.
 
-`ProducerContext` carries credentials and lets the producer check out a connection for ad-hoc
+`ProducerContext` borrows the worker's set of exact application names for each poll.
+It carries credentials and lets the producer check out a connection for ad-hoc
 SQL or begin a write transaction from the engine's outbox. The engine passes the context at
 the start of each poll. The context encapsulates the outbox reference. `SteamSource` owns an
 injected `SteamClient`, `SteamDestination`, `Box<dyn SteamIngest>`, and `BatchProcessHandler`.
-`SteamIngest` extends `Ingest` with Steam partner checkpoint reads. `SqliteSteamIngest`
+`SteamIngest` extends `Ingest` with Steam partner checkpoint reads and sales date replacement. `SqliteSteamIngest`
 implements both traits. Batch operations, ad-hoc SQL, and `Ingest::enqueue_message` can share the caller's
 transaction. Closing requires an open status and a missing end time.
 
-`SteamSource::poll` opens and commits a financial batch, calls `financial_ingestion`, and
-closes the batch in a separate transaction. The financial workflow returns changed dates,
-no change, or a Steam error without touching the batch lifecycle.
-`SteamWebApiClient` implements `GetChangedDatesForPartner`. The Steam-specific destination
+`SteamSource::poll` delegates to `financial_ingestion`, which opens and commits its own
+financial batch before collection and closes it in a separate transaction.
+`SteamWebApiClient` implements `GetChangedDatesForPartner` and `GetDetailedSales`. The Steam-specific destination
 contract supplies the acknowledged watermark. The adapter releases its local connection before
-either network request. A failed batch links a sanitized error code and message in the same
+making network requests. A failed batch links a sanitized error code and message in the same
 transaction as the end time. Discovery never writes a checkpoint.
 
-The destination has a test implementation only. Detailed sales, finalization and dispatch
-database operations remain planned. When the watermark advances, `poll` records a failed
-batch and returns `CollectionUnavailable` so the next attempt uses the same checkpoint.
+When the watermark advances, `collect_changed_dates` uses `buffer_unordered` to run up to
+four date collectors per financial batch. Each completion frees a slot for another date.
+The first error drops the remaining futures. No collection tasks outlive the poll.
+
+`collect_detailed_sales` starts each date at zero, follows the returned cursor sequentially,
+and includes the page that repeats the requested cursor. It accumulates rows and nine lookup
+maps per date in memory. A decreasing cursor, a row from another date, or conflicting values
+for one lookup key fail the batch. Once pagination completes, `DetailedSales::flatten` combines
+the rows and lookup values into a `SteamSalesDate`. Missing application attribution fails the
+batch. The adapter retains all dates in memory until collection completes.
+
+`SqliteSteamIngest::replace_sales_date` writes the count and replaces that day's rows in a
+caller-owned transaction. Tests exercise this operation independently of the poll. The
+destination has a test implementation only. Financial finalization and dispatch database
+operations remain planned. After successful collection
+for an advanced watermark, even with an empty date list, the adapter discards the in-memory
+results and fails the batch with `CollectionUnavailable` to preserve the committed checkpoint.
 
 ```text
-agent ──► load FileCredentialStore and select worker factories
-   └──► SyncEngine::open (database path, credential store, producer factory, sender factory)
+agent ──► load FileCredentialStore and group game names by platform
+   └──► SyncEngine::open (database path, credential store, names by platform, worker factories)
           ├──► Outbox::open_or_create (prepare file and initialize or verify schema)
-          ├──► CLI producer factory → unique platforms across games → create_sources
+          ├──► create_sources (unique platforms from the name map)
           │      ├──► empty producer list (empty selection)
           │      └──► reject selection (Steam unavailable)
+          ├──► pair each producer with its platform's application names
           └──► sender factory (meridian_cloud::create_sender) after successful source creation
 
 SyncEngine
   ├──► shutdown signal ──► stop recurring work ──► cancel workers still running at deadline
-  ├──► one task per producer
+  ├──► one task per producer, owning its configured names
   │      └──► Producer::poll(ProducerContext)
+  │                  ├──► ProducerContext::application_names → borrowed set for this platform
   │                  ├──► ProducerContext::connection → Outbox::connection
   │                  ├──► ProducerContext::begin_write → Outbox::begin_write
   │                  └──► notify sender on completion
@@ -118,15 +137,25 @@ SyncEngine
                      └──► SenderContext::begin_write → Outbox::begin_write
 
 SteamSource::poll (injected source)
-  ├──► BatchProcessHandler → open financial batch and commit
-  ├──► financial_ingestion
-  │      ├──► dyn SteamIngest → committed_watermark (SqliteSteamIngest or test substitute)
-  │      ├──► SteamDestination → acknowledged watermark or offline fallback
-  │      └──► SteamClient → GetChangedDatesForPartner
-  └──► BatchProcessHandler → close financial batch and commit
-          ├──► unchanged, no dates → close successful_no_change
-          ├──► advanced → failed with CollectionUnavailable
-          └──► ingestion error → failed with linked error
+  └──► financial_ingestion
+         ├──► BatchProcessHandler → open financial batch and commit
+         ├──► collect_financial_data
+         │      ├──► dyn SteamIngest → committed_watermark (SqliteSteamIngest or test substitute)
+         │      ├──► SteamDestination → acknowledged watermark or offline fallback
+         │      ├──► SteamClient → GetChangedDatesForPartner
+         │      └──► advanced → collect_changed_dates → up to 4 concurrent dates
+         │             └──► collect_detailed_sales → SteamClient → GetDetailedSales
+         │                    └──► append rows and merge lookups until max_id = highwatermark_id
+         │                           └──► flatten → SteamSalesDate
+         └──► BatchProcessHandler → close financial batch and commit
+                ├──► unchanged, no dates → successful_no_change
+                └──► collection error → failed with linked error
+
+SqliteSteamIngest::replace_sales_date (caller-owned transaction)
+  ├──► steam_collected_date → one row per batch and date, including empty dates
+  ├──► steam_detailed_sales_result → remove the prior date's rows
+  ├──► mer_application → resolve local application IDs by Steam AppID
+  └──► steam_detailed_sales_result → bulk insert flattened sales
 ```
 
 `MeridianSender` is the customer-side `Sender` adapter for Meridian Cloud. It owns an injected

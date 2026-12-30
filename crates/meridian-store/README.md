@@ -10,7 +10,7 @@ persistence, platform adapters, and local orchestration. These types live in
 and implementation status.
 
 `Ingest` defines how a platform queues a batch message. `SteamIngest` extends it with
-partner checkpoint reads. `SqliteSteamIngest` implements both traits. Platform adapters
+partner checkpoint reads and complete sales date replacement. `SqliteSteamIngest` implements both traits. Platform adapters
 share a `BatchProcessHandler` for batch lifecycle operations. The public
 `meridian_store::Outbox::begin_write` method starts a SQLite `BEGIN IMMEDIATE` transaction
 for batch operations, ad-hoc SQL, and `Ingest::enqueue_message`. The caller commits or
@@ -19,6 +19,17 @@ rolls back the transaction as a unit. See the [`Outbox` implementation](src/lib.
 Platform adapters start write transactions through `ProducerContext::begin_write` or
 `SenderContext::begin_write`. Both methods delegate to `Outbox::begin_write`. SQLite operations
 and atomic source-data, checkpoint, and outbox updates belong in this crate.
+
+`SteamIngest::replace_sales_date` takes a complete Pacific date from one Steam partner and
+records its row count in `steam_collected_date`. The count belongs to the batch and survives
+later replacements. A zero count in a successful batch distinguishes a collected empty date
+from an uncollected date. Both sales and collection history reference the batch independently.
+Roll back the entire transaction on failure.
+
+Sales use `YYYY-MM-DD` for the local date. The store associates microtransactions with
+`appid` and packages (including key activations) with `primary_appid`. It creates missing
+application records by Steam AppID and fills missing names without overwriting existing names.
+Every replacement covers all applications for the date, independent of the outbound selection.
 
 `Outbox::register_agent` binds a database to the studio and agent IDs supplied by enrollment.
 Repeating the same binding succeeds. A different studio or agent uses a fresh database.

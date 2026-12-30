@@ -3,6 +3,7 @@ use uuid::Uuid;
 
 use super::{
    SteamIngest,
+   SteamSalesDate,
    queries,
 };
 use crate::{
@@ -35,6 +36,15 @@ impl SteamIngest for SqliteSteamIngest {
                .map_err(|_| OutboxError::InvalidSteamWatermark)
          })
          .transpose()
+   }
+
+   async fn replace_sales_date(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+      batch_process_id: i64,
+      sales: &SteamSalesDate,
+   ) -> Result<(), OutboxError> {
+      queries::replace_sales_date(transaction, batch_process_id, sales).await
    }
 }
 

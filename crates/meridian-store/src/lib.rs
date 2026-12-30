@@ -47,7 +47,10 @@ pub use ingest::{
    Ingest,
    steam::{
       SqliteSteamIngest,
+      SteamDiscount,
       SteamIngest,
+      SteamSale,
+      SteamSalesDate,
    },
 };
 pub use registration::AgentRegistration;
@@ -195,6 +198,10 @@ pub enum OutboxError {
    InvalidRegisteredAgentId(#[source] uuid::Error),
    #[error("The stored Steam partner watermark is invalid.")]
    InvalidSteamWatermark,
+   #[error("Steam sales data cannot be stored for this application or date.")]
+   InvalidSteamSale,
+   #[error("Could not encode Steam discount components.")]
+   SteamDiscountEncoding(#[source] serde_json::Error),
    #[error("Could not encode the sync envelope.")]
    EnvelopeEncoding(#[from] serde_json::Error),
    #[error(transparent)]

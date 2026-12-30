@@ -345,6 +345,31 @@ async fn failed_close_leaves_the_batch_open() {
    outbox.pool.close().await;
 }
 
+#[tokio::test]
+async fn collected_dates_require_a_batch_calendar_day_and_nonnegative_count() {
+   let database = TestDatabase::new();
+   let outbox = database.open().await;
+   let batch = open_batch(&outbox, BatchProcessType::FinancialIngestion).await;
+   for (id, date, count) in [
+      (-1, "2025-05-01", 1_i64),
+      (batch, "2025-05-01", -1),
+      (batch, "2025-02-29", 0),
+      (batch, "2025/05/01", 0),
+   ] {
+      sqlx::query(
+         "INSERT INTO steam_collected_date (batch_process_id, date, record_count)
+          VALUES (?1, ?2, ?3)",
+      )
+      .bind(id)
+      .bind(date)
+      .bind(count)
+      .execute(&outbox.pool)
+      .await
+      .unwrap_err();
+   }
+   outbox.pool.close().await;
+}
+
 async fn open_batch(outbox: &Outbox, process_type: BatchProcessType) -> i64 {
    let mut transaction = outbox.begin_write().await.unwrap();
    let id = BatchProcessHandler

@@ -4,6 +4,7 @@
 )]
 
 use std::{
+   collections::HashSet,
    env,
    fs,
    path::PathBuf,
@@ -28,6 +29,7 @@ use meridian_platform::{
       SteamDestination,
       SteamError,
       SteamSource,
+      sales::DetailedSalesPage,
    },
 };
 use meridian_store::{
@@ -42,6 +44,7 @@ use meridian_store::{
    SqliteSteamIngest,
    SqliteTransaction,
    SteamIngest,
+   SteamSalesDate,
 };
 
 struct Credentials(SecretString);
@@ -83,6 +86,15 @@ impl SteamIngest for FixedWatermark {
    ) -> Result<Option<u64>, OutboxError> {
       Ok(Some(self.0))
    }
+
+   async fn replace_sales_date(
+      &self,
+      _transaction: &mut SqliteTransaction<'_>,
+      _batch_process_id: i64,
+      _sales: &SteamSalesDate,
+   ) -> Result<(), OutboxError> {
+      panic!("An unchanged watermark must not replace sales")
+   }
 }
 
 struct Client {
@@ -103,6 +115,17 @@ impl SteamClient for Client {
          dates:                self.dates.iter().copied().map(String::from).collect(),
          result_highwatermark: self.returned.ok_or(SteamClientError::Unavailable)?,
       })
+   }
+
+   async fn get_detailed_sales(
+      &self,
+      _key: &SecretString,
+      date: &str,
+      highwatermark_id: u64,
+   ) -> Result<DetailedSalesPage, SteamClientError> {
+      assert!(self.dates.contains(&date));
+      assert_eq!(highwatermark_id, 0);
+      Ok(DetailedSalesPage::default())
    }
 }
 
@@ -176,6 +199,7 @@ async fn checkpoint(outbox: &Outbox, value: &str, outcome: Option<BatchOutcome<'
 async fn poll_can_use_an_injected_watermark_without_a_stored_checkpoint() {
    let (_database, outbox) = Database::open("injected").await;
    let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+   let names = HashSet::new();
    let steam = SteamSource::builder()
       .client(Box::new(Client {
          expected: Some(42),
@@ -189,7 +213,7 @@ async fn poll_can_use_an_injected_watermark_without_a_stored_checkpoint() {
       .batch_processes(BatchProcessHandler)
       .build();
    steam
-      .poll(ProducerContext::new(&credentials, &outbox))
+      .poll(ProducerContext::new(&credentials, &outbox, &names))
       .await
       .unwrap();
 }
@@ -198,6 +222,7 @@ async fn poll_can_use_an_injected_watermark_without_a_stored_checkpoint() {
 async fn poll_uses_the_greatest_committed_watermark_without_advancing_it() {
    let (_database, outbox) = Database::open("advance").await;
    let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+   let names = HashSet::new();
    checkpoint(&outbox, "9", Some(BatchOutcome::Successful)).await;
    checkpoint(&outbox, "10", Some(BatchOutcome::Successful)).await;
    checkpoint(&outbox, "999", None).await;
@@ -208,7 +233,7 @@ async fn poll_uses_the_greatest_committed_watermark_without_advancing_it() {
       (Err(DestinationWatermarkError::Unavailable), 10),
    ] {
       source(destination, Some(expected), Some(expected), &[])
-         .poll(ProducerContext::new(&credentials, &outbox))
+         .poll(ProducerContext::new(&credentials, &outbox, &names))
          .await
          .unwrap();
    }
@@ -226,7 +251,8 @@ async fn poll_uses_the_greatest_committed_watermark_without_advancing_it() {
 async fn a_fresh_installation_can_resume_at_the_destination_and_close_without_changes() {
    let (_database, outbox) = Database::open("equal").await;
    let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
-   let context = ProducerContext::new(&credentials, &outbox);
+   let names = HashSet::new();
+   let context = ProducerContext::new(&credentials, &outbox, &names);
    source(Ok(Some(42)), Some(42), Some(42), &[])
       .poll(context)
       .await
@@ -254,9 +280,49 @@ async fn a_fresh_installation_can_resume_at_the_destination_and_close_without_ch
 }
 
 #[tokio::test]
+async fn changed_dates_share_one_financial_batch_and_leave_the_checkpoint_intact() {
+   let (_database, outbox) = Database::open("multiple-dates").await;
+   let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+   let names = HashSet::new();
+   checkpoint(&outbox, "42", Some(BatchOutcome::Successful)).await;
+   let dates = &[
+      "2025/05/04",
+      "2025/05/05",
+      "2025/05/06",
+      "2025/05/07",
+      "2025/05/08",
+   ];
+   let result = source(Ok(None), Some(42), Some(43), dates)
+      .poll(ProducerContext::new(&credentials, &outbox, &names))
+      .await;
+   assert!(matches!(
+      result,
+      Err(ProducerError::Steam(SteamError::CollectionUnavailable))
+   ));
+   let mut connection = outbox.connection().await.unwrap();
+   let counts: (i64, i64, i64) = sqlx::query_as(
+      "SELECT (SELECT count(*) FROM mer_batch_process),
+              (SELECT count(*) FROM steam_partner_highwatermark),
+              (SELECT count(*) FROM mer_outbox_message)",
+   )
+   .fetch_one(&mut *connection)
+   .await
+   .unwrap();
+   assert_eq!(counts, (2, 1, 0));
+   assert_eq!(
+      SqliteSteamIngest
+         .committed_watermark(&mut connection)
+         .await
+         .unwrap(),
+      Some(42)
+   );
+}
+
+#[tokio::test]
 async fn failures_end_the_batch_and_link_a_safe_error_without_advancing() {
    let (_database, outbox) = Database::open("failure").await;
    let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+   let names = HashSet::new();
    for (local, steam, code) in [
       (
          None,
@@ -302,7 +368,7 @@ async fn failures_end_the_batch_and_link_a_safe_error_without_advancing() {
       if let Some(value) = local {
          checkpoint(&outbox, value, Some(BatchOutcome::Successful)).await;
       }
-      let context = ProducerContext::new(&credentials, &outbox);
+      let context = ProducerContext::new(&credentials, &outbox, &names);
       let error = steam.poll(context).await.unwrap_err();
       assert!(matches!(error, ProducerError::Steam(_)));
       if code == "STEAM_COLLECTION_UNAVAILABLE" {

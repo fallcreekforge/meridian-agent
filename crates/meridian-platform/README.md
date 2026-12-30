@@ -15,8 +15,10 @@ platform in unspecified order. If any platform is unavailable, the factory retur
 a `SteamDestination` for acknowledged financial progress, a `Box<dyn SteamIngest>` for
 local persistence, and a shared `BatchProcessHandler`. The source accepts `SqliteSteamIngest`
 or a test implementation of the same traits.
-Local orchestration supplies a `ProducerContext` to each `Producer::poll`. The context provides
-credentials and on-demand SQLite access. Use `connection()` for a standalone ad-hoc phase and
+Local orchestration supplies a `ProducerContext` to each `Producer::poll`. Its `application_names`
+field borrows the distinct names configured for the producer's platform, preserving spelling
+and case. The context also provides credentials and on-demand SQLite access.
+Use `connection()` for a standalone ad-hoc phase and
 `begin_write()` to share one transaction across related operations. The adapter coordinates
 collection and ingestion and ends each database phase before awaiting network I/O. Reusable
 ingestion operations and transaction setup belong in `meridian-store`.

@@ -1,12 +1,21 @@
 use async_trait::async_trait;
 
 use super::Ingest;
-use crate::OutboxError;
+use crate::{
+   OutboxError,
+   SqliteTransaction,
+};
 
 mod adapter;
 mod queries;
+mod sales;
 
 pub use adapter::SqliteSteamIngest;
+pub use sales::{
+   SteamDiscount,
+   SteamSale,
+   SteamSalesDate,
+};
 
 /// Persistence operations specific to Steam collection.
 #[async_trait]
@@ -17,4 +26,14 @@ pub trait SteamIngest: Ingest {
       &self,
       connection: &mut sqlx::SqliteConnection,
    ) -> Result<Option<u64>, OutboxError>;
+
+   /// Replace the complete partner date and record its count, including zero.
+   /// Roll back the caller's transaction if any date or finalization step
+   /// fails.
+   async fn replace_sales_date(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+      batch_process_id: i64,
+      sales: &SteamSalesDate,
+   ) -> Result<(), OutboxError>;
 }

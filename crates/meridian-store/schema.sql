@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS mer_error (
     stack_trace TEXT
 );
 
--- Single Table Inheritance table for configured applications.
+-- Single table inheritance for applications observed across platforms.
 -- Will be expanded with more columns for each platform.
 CREATE TABLE IF NOT EXISTS mer_application (
     application_id          INTEGER PRIMARY KEY,
@@ -113,6 +113,21 @@ CREATE TABLE IF NOT EXISTS steam_partner_highwatermark (
     )
 );
 
+-- A completed collection can have no sales. Keep its count across replacements.
+CREATE TABLE IF NOT EXISTS steam_collected_date (
+    collected_date_id INTEGER PRIMARY KEY,
+    batch_process_id  INTEGER NOT NULL,
+    "date"            TEXT NOT NULL CHECK (date("date", '+0 days') IS "date"),
+    record_count      INTEGER NOT NULL CHECK (
+        typeof(record_count) = 'integer' AND record_count >= 0
+    ),
+
+    UNIQUE (batch_process_id, "date"),
+    FOREIGN KEY (batch_process_id) REFERENCES mer_batch_process (
+        batch_process_id
+    )
+);
+
 CREATE TABLE IF NOT EXISTS steam_app_type (
     steam_app_type_id INTEGER PRIMARY KEY,
     steam_name        TEXT
@@ -154,8 +169,7 @@ CREATE TABLE IF NOT EXISTS steam_detailed_sales_result (
     combined_discount_id          INTEGER,
     combined_discount_name        TEXT,
     total_discount_percentage     INTEGER,
-    -- Array of objects with discountid, discount_description, discount_group,
-    -- and discount_percentage. NULL denotes unavailable component metadata.
+    -- Each component retains its discountid even when metadata is missing.
     discounts_json                TEXT CHECK (
         discounts_json IS NULL
         OR (json_valid(discounts_json) AND json_type(discounts_json) = 'array')
@@ -180,3 +194,9 @@ CREATE TABLE IF NOT EXISTS steam_detailed_sales_result (
         batch_process_id
     )
 );
+
+CREATE INDEX IF NOT EXISTS steam_sales_by_date
+ON steam_detailed_sales_result ("date");
+
+CREATE INDEX IF NOT EXISTS steam_sales_by_application_date
+ON steam_detailed_sales_result (application_id, "date");

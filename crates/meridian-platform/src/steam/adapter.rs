@@ -1,6 +1,11 @@
 use std::cmp::Ordering;
 
 use async_trait::async_trait;
+use futures_util::{
+   StreamExt as _,
+   TryStreamExt as _,
+   stream,
+};
 use meridian_credential_store::CredentialKey;
 use meridian_store::{
    BatchOutcome,
@@ -12,16 +17,20 @@ use meridian_store::{
 };
 use thiserror::Error;
 
-use super::client::{
-   ChangedDates,
-   SteamClient,
-   SteamClientError,
+use super::{
+   client::{
+      SteamClient,
+      SteamClientError,
+   },
+   sales::collect_detailed_sales,
 };
 use crate::{
    Producer,
    ProducerContext,
    ProducerError,
 };
+
+const MAX_CONCURRENT_DATES: usize = 4;
 
 #[derive(Debug, Error)]
 pub enum SteamError {
@@ -39,6 +48,12 @@ pub enum SteamError {
    Client(#[from] SteamClientError),
    #[error("Steam returned watermark {steam} below Meridian watermark {meridian}.")]
    WatermarkRegression { steam: u64, meridian: u64 },
+   #[error("Steam returned a sales cursor below the requested cursor.")]
+   CursorRegression,
+   #[error("Steam returned conflicting lookup values for the same date and identifier.")]
+   ConflictingLookup,
+   #[error("Steam did not identify an application for a sales row.")]
+   MissingSalesApplication,
 }
 
 impl SteamError {
@@ -54,6 +69,9 @@ impl SteamError {
          Self::Client(SteamClientError::Rejected) => "STEAM_REQUEST_REJECTED",
          Self::Client(SteamClientError::InvalidResponse) => "STEAM_INVALID_RESPONSE",
          Self::WatermarkRegression { .. } => "STEAM_WATERMARK_REGRESSION",
+         Self::CursorRegression => "STEAM_CURSOR_REGRESSION",
+         Self::ConflictingLookup => "STEAM_CONFLICTING_LOOKUP",
+         Self::MissingSalesApplication => "STEAM_MISSING_SALES_APPLICATION",
          Self::CollectionUnavailable => "STEAM_COLLECTION_UNAVAILABLE",
          Self::ClientInitialization(_) => "STEAM_CLIENT_INITIALIZATION",
          Self::UnrecognizedGame => "STEAM_UNRECOGNIZED_GAME",
@@ -106,12 +124,7 @@ impl SteamSource {
       }
    }
 
-   /// Returns changed financial dates and their proposed checkpoint.
-   /// An unchanged partner watermark yields `None`.
-   async fn financial_ingestion(
-      &self,
-      context: &ProducerContext<'_>,
-   ) -> Result<Option<ChangedDates>, SteamError> {
+   async fn collect_financial_data(&self, context: &ProducerContext<'_>) -> Result<(), SteamError> {
       let meridian = self.meridian_watermark(context).await?;
       let key = context.credential_store.get(CredentialKey::SteamFinancial);
       let changes = self
@@ -119,7 +132,7 @@ impl SteamSource {
          .get_changed_dates_for_partner(key, meridian)
          .await?;
       match changes.result_highwatermark.cmp(&meridian) {
-         Ordering::Equal if changes.dates.is_empty() => Ok(None),
+         Ordering::Equal if changes.dates.is_empty() => Ok(()),
          Ordering::Equal => Err(SteamClientError::InvalidResponse.into()),
          Ordering::Less => {
             Err(SteamError::WatermarkRegression {
@@ -127,7 +140,19 @@ impl SteamSource {
                meridian,
             })
          },
-         Ordering::Greater => Ok(Some(changes)),
+         Ordering::Greater => {
+            collect_changed_dates(changes.dates, |date| {
+               async move {
+                  collect_detailed_sales(self.client.as_ref(), key, date)
+                     .await?
+                     .flatten()
+               }
+            })
+            .await?;
+            // An advanced checkpoint requires atomic finalization, even for
+            // zero dates.
+            Err(SteamError::CollectionUnavailable)
+         },
       }
    }
 
@@ -151,15 +176,8 @@ impl SteamSource {
          Err(error) => Err(error.into()),
       }
    }
-}
 
-#[async_trait]
-impl Producer for SteamSource {
-   fn platform(&self) -> Platform {
-      Platform::Steam
-   }
-
-   async fn poll(&self, context: ProducerContext<'_>) -> Result<(), ProducerError> {
+   async fn financial_ingestion(&self, context: &ProducerContext<'_>) -> Result<(), ProducerError> {
       let mut transaction = context.begin_write().await?;
       let batch_process_id = self
          .batch_processes
@@ -171,11 +189,7 @@ impl Producer for SteamSource {
          .await?;
       transaction.commit().await.map_err(OutboxError::from)?;
 
-      let result = match self.financial_ingestion(&context).await {
-         Ok(None) => Ok(()),
-         Ok(Some(_)) => Err(SteamError::CollectionUnavailable),
-         Err(error) => Err(error),
-      };
+      let result = self.collect_financial_data(context).await;
       let message;
       let outcome = match result {
          Ok(()) => BatchOutcome::SuccessfulNoChange,
@@ -194,5 +208,123 @@ impl Producer for SteamSource {
          .await?;
       transaction.commit().await.map_err(OutboxError::from)?;
       result.map_err(ProducerError::from)
+   }
+}
+
+#[async_trait]
+impl Producer for SteamSource {
+   fn platform(&self) -> Platform {
+      Platform::Steam
+   }
+
+   async fn poll(&self, context: ProducerContext<'_>) -> Result<(), ProducerError> {
+      self.financial_ingestion(&context).await
+   }
+}
+
+/// Keep each date's pagination in one future. Dropping the stream cancels
+/// outstanding dates on the first error or when the poll is cancelled.
+async fn collect_changed_dates<T, F>(
+   dates: Vec<String>,
+   collect: impl FnMut(String) -> F,
+) -> Result<Vec<T>, SteamError>
+where
+   F: Future<Output = Result<T, SteamError>>,
+{
+   stream::iter(dates)
+      .map(collect)
+      .buffer_unordered(MAX_CONCURRENT_DATES)
+      .try_collect()
+      .await
+}
+
+#[cfg(test)]
+mod tests {
+   use std::{
+      cell::RefCell,
+      pin::pin,
+   };
+
+   use futures_util::FutureExt as _;
+   use tokio::sync::oneshot;
+
+   use super::{
+      MAX_CONCURRENT_DATES,
+      SteamClientError,
+      SteamError,
+      collect_changed_dates,
+   };
+
+   #[derive(Default)]
+   struct PendingSales(RefCell<Vec<oneshot::Sender<Result<(), SteamError>>>>);
+
+   impl PendingSales {
+      async fn collect(&self, date: String) -> Result<String, SteamError> {
+         let (send, receive) = oneshot::channel();
+         self.0.borrow_mut().push(send);
+         receive.await.unwrap()?;
+         Ok(date)
+      }
+   }
+
+   #[test]
+   fn a_finished_date_frees_one_slot_while_earlier_dates_are_pending() {
+      let dates: Vec<_> = (1..=MAX_CONCURRENT_DATES + 2)
+         .map(|day| format!("2025/05/{day:02}"))
+         .collect();
+      let sales = PendingSales::default();
+      let mut work = pin!(collect_changed_dates(dates.clone(), |date| {
+         sales.collect(date)
+      }));
+      assert!(work.as_mut().now_or_never().is_none());
+      assert_eq!(sales.0.borrow().len(), MAX_CONCURRENT_DATES);
+
+      for _ in MAX_CONCURRENT_DATES..dates.len() {
+         sales.0.borrow_mut().pop().unwrap().send(Ok(())).unwrap();
+         assert!(work.as_mut().now_or_never().is_none());
+         assert_eq!(sales.0.borrow().len(), MAX_CONCURRENT_DATES);
+      }
+
+      for pending in sales.0.take() {
+         pending.send(Ok(())).unwrap();
+      }
+      let mut results = work.now_or_never().unwrap().unwrap();
+      results.sort_unstable();
+      assert_eq!(results, dates);
+   }
+
+   #[test]
+   fn a_failed_date_cancels_pending_dates_and_skips_queued_dates() {
+      let dates = (1..=MAX_CONCURRENT_DATES + 1)
+         .map(|day| format!("2025/05/{day:02}"))
+         .collect();
+      let sales = PendingSales::default();
+      let mut work = pin!(collect_changed_dates(dates, |date| sales.collect(date)));
+      assert!(work.as_mut().now_or_never().is_none());
+      let mut pending = sales.0.take();
+      assert_eq!(pending.len(), MAX_CONCURRENT_DATES);
+      pending
+         .pop()
+         .unwrap()
+         .send(Err(SteamClientError::Unavailable.into()))
+         .unwrap();
+      assert!(matches!(
+         work.now_or_never(),
+         Some(Err(SteamError::Client(SteamClientError::Unavailable)))
+      ));
+      assert!(pending.iter().all(oneshot::Sender::is_closed));
+      assert!(sales.0.borrow().is_empty());
+   }
+
+   #[test]
+   fn dropping_collection_cancels_in_flight_dates() {
+      let sales = PendingSales::default();
+      let dates = vec![String::from("2025/05/01"), String::from("2025/05/02")];
+      {
+         let mut work = pin!(collect_changed_dates(dates, |date| sales.collect(date)));
+         assert!(work.as_mut().now_or_never().is_none());
+         assert_eq!(sales.0.borrow().len(), 2);
+      }
+      assert!(sales.0.borrow().iter().all(oneshot::Sender::is_closed));
    }
 }

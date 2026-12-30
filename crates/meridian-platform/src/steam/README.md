@@ -414,6 +414,30 @@ with four fractional digits. Preserve precision. Fields vary by category; absenc
 The upstream example quotes `max_id` despite its declared `int64` type. Treat 64-bit cursors
 losslessly. Revenue-share tier values: `0`, `1`, `2` correspond to no bonus, 5%, 10%.
 
+#### Detailed sales lookups
+
+Accumulate lookup entries across all pages of a single date. Identical entries share a key.
+Conflicting values for a key invalidate the date. Resolve references after the last page,
+since lookup entries can arrive separately from the sales rows that use them.
+
+The [SQLite schema](../../../meridian-store/schema.sql) reserves the following columns in
+`steam_detailed_sales_result` for lookup values.
+
+| Steam collection | Lookup key | Sales columns for metadata |
+| --- | --- | --- |
+| `package_info` | `packageid` | `package_name` |
+| `bundle_info` | `bundleid` | `bundle_name` |
+| `app_info` | `appid` and `primary_appid` independently | `app_name`, `primary_app_name` |
+| `partner_info` | `partnerid` and `view_grant_partnerid` independently | `partner_name`, `view_grant_partner_name` |
+| `game_item_info` | (`appid`, `game_item_id`) | `game_item_description`, `game_item_category` |
+| `country_info` | `country_code` | `country_name`, `region` |
+| `key_request_info` | `key_request_id` | `key_request_notes`, `game_code_id`, `game_code_description`, `territory_code_id`, `territory_code_description` |
+| `combined_discount_info` | `combined_discount_id` | `combined_discount_name`, `total_discount_percentage` |
+| `discount_info` | Each `discountid` in the combined discount's `discount_ids` | `discounts_json` |
+
+One sale can have multiple discount components. Keep each component's ID in the JSON array
+even if Steam omits its description, group, or percentage. This preserves one row per sale.
+
 ### Wishlists
 
 ```http

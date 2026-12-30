@@ -1,5 +1,8 @@
 use std::{
-   collections::HashSet,
+   collections::{
+      HashMap,
+      HashSet,
+   },
    io,
    path::{
       Path,
@@ -114,11 +117,17 @@ fn run_command(cmd: &Command) -> Result<(), String> {
    }
 }
 
-fn selected_platforms(games: &[GameConfig]) -> HashSet<Platform> {
-   games
-      .iter()
-      .flat_map(|game| game.platforms.iter().copied())
-      .collect()
+fn application_names_by_platform(games: &[GameConfig]) -> HashMap<Platform, HashSet<String>> {
+   let mut selections = HashMap::new();
+   for game in games {
+      for &platform in &game.platforms {
+         selections
+            .entry(platform)
+            .or_insert_with(HashSet::new)
+            .insert(game.name.clone());
+      }
+   }
+   selections
 }
 
 async fn run_agent(
@@ -129,7 +138,8 @@ async fn run_agent(
    let engine = SyncEngine::open(
       database_path,
       Arc::new(credential_store),
-      || create_sources(selected_platforms(games)),
+      application_names_by_platform(games),
+      create_sources,
       create_sender,
    )
    .await
@@ -161,7 +171,7 @@ mod tests {
    use super::*;
 
    #[test]
-   fn platform_selection_is_unique_within_and_across_games() {
+   fn each_platform_gets_its_distinct_configured_names() {
       let games = [
          GameConfig {
             name:      String::from("First game"),
@@ -171,8 +181,30 @@ mod tests {
             name:      String::from("Second game"),
             platforms: vec![Platform::Steam],
          },
+         GameConfig {
+            name:      String::from("First game"),
+            platforms: vec![Platform::Steam],
+         },
+         GameConfig {
+            name:      String::from("first game"),
+            platforms: vec![Platform::Steam],
+         },
+         GameConfig {
+            name:      String::from("Unselected"),
+            platforms: vec![],
+         },
       ];
-      assert_eq!(selected_platforms(&games), HashSet::from([Platform::Steam]));
-      assert!(selected_platforms(&[]).is_empty());
+      assert_eq!(
+         application_names_by_platform(&games),
+         HashMap::from([(
+            Platform::Steam,
+            HashSet::from([
+               "First game".into(),
+               "Second game".into(),
+               "first game".into()
+            ])
+         )])
+      );
+      assert!(application_names_by_platform(&[]).is_empty());
    }
 }
