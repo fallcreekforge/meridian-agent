@@ -394,10 +394,15 @@ mod poll_tests {
          date: &str,
          highwatermark_id: u64,
       ) -> Result<DetailedSalesPage, SteamClientError> {
-         assert_eq!(date, "2025/05/01");
-         let body = match highwatermark_id {
-            0 => r#"{"response":{"results":[],"max_id":"7"}}"#,
-            7 => r#"{"response":{"max_id":"6"}}"#,
+         let body = match (date, highwatermark_id) {
+            ("2025/05/01", 0) => r#"{"response":{"results":[],"max_id":"7"}}"#,
+            ("2025/05/01", 7) => r#"{"response":{"max_id":"6"}}"#,
+            ("2025/05/02", 0 | 7) => {
+               r#"{"response":{"max_id":7,"results":[
+               {"partnerid":10500,"date":"2025/05/02","line_item_type":"MicroTxn",
+                "appid":1099,"game_item_id":1,"gross_units_sold":2}
+            ]}}"#
+            },
             _ => panic!("Unexpected cursor"),
          };
          decode_response(http::Response::new(body).into()).await
@@ -444,6 +449,21 @@ mod poll_tests {
       .execute(&mut *transaction)
       .await
       .unwrap();
+      sqlx::query("INSERT INTO mer_application (steam_app_id, steam_app_name) VALUES (1099, 'B')")
+         .execute(&mut *transaction)
+         .await
+         .unwrap();
+      sqlx::query(
+         "INSERT INTO steam_detailed_sales_result
+             (application_id, batch_process_id, date, partnerid, line_item_type,
+              app_id, game_item_id, gross_units_sold)
+          SELECT application_id, ?1, '2025-05-02', 10500, 'MicroTxn', 1099, 1, 5
+          FROM mer_application WHERE steam_app_id = 1099",
+      )
+      .bind(batch.id)
+      .execute(&mut *transaction)
+      .await
+      .unwrap();
       BatchProcessHandler
          .close_batch_process(&mut transaction, batch.id, BatchOutcome::Successful)
          .await
@@ -473,6 +493,10 @@ mod poll_tests {
          (
             r#"{"response":{"dates":["2025/05/01"],"result_highwatermark":"43"}}"#,
             Some("STEAM_CURSOR_REGRESSION"),
+         ),
+         (
+            r#"{"response":{"dates":["2025/05/02"],"result_highwatermark":"43"}}"#,
+            Some("STEAM_DUPLICATE_SALES_AGGREGATE"),
          ),
       ] {
          let steam = SteamSource::builder()
@@ -517,6 +541,14 @@ mod poll_tests {
             "{body}"
          );
       }
+      let prior: Vec<(i64, i64)> = sqlx::query_as(
+         "SELECT batch_process_id, gross_units_sold FROM steam_detailed_sales_result
+          WHERE date = '2025-05-02'",
+      )
+      .fetch_all(&mut *outbox.connection().await.unwrap())
+      .await
+      .unwrap();
+      assert_eq!(prior, [(batch.id, 5)]);
       drop(outbox);
       let _ = fs::remove_file(path);
    }

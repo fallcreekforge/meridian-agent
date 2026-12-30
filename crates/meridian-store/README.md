@@ -10,8 +10,9 @@ persistence, platform adapters, and local orchestration. These types live in
 and implementation status.
 
 `Ingest` defines how a platform queues a batch of messages. `SteamIngest` extends it with
-partner checkpoint reads, writes and complete sales date replacement. `SqliteSteamIngest` implements both traits. Platform adapters
-share a `BatchProcessHandler` for batch lifecycle operations. The public
+partner checkpoints, destination acknowledgements and complete sales date replacement.
+`SqliteSteamIngest` implements both traits. Platform adapters share a `BatchProcessHandler`
+for batch lifecycle operations. The public
 `meridian_store::Outbox::begin_write` method starts a SQLite `BEGIN IMMEDIATE` transaction
 for batch operations, ad-hoc SQL, and `Ingest::enqueue_messages`. The caller commits or
 rolls back the transaction as a unit. See the [`Outbox` implementation](src/lib.rs).
@@ -24,6 +25,12 @@ Each outbox message receives a separate `MessageId` that stays stable across del
 Platform adapters start write transactions through `ProducerContext::begin_write` or
 `SenderContext::begin_write`. Both methods delegate to `Outbox::begin_write`. SQLite operations
 and atomic source-data, checkpoint, and outbox updates belong in this crate.
+
+For the installation's Steam partner, `steam_destination_highwatermark` retains the highest
+verified destination acknowledgement independently of local collection. An acknowledgement
+can advance even when the poll has no dates to replace. Only successful financial batches in
+`steam_partner_highwatermark` establish local progress. Store both watermarks as decimal text
+and compare their unsigned 64-bit values numerically.
 
 `SteamIngest::replace_sales_date` takes a complete Pacific date from one Steam partner and
 records its row count in `steam_collected_date`. The count belongs to the batch and survives

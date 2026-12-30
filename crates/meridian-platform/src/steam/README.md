@@ -408,6 +408,9 @@ created before January 2013.
 | In-game purchase | `line_item_type=MicroTxn` | `appid`, `game_item_id` |
 | Key activation | `line_item_type=Package`, `package_sale_type=Retail` | `packageid`, `key_request_id` |
 
+Use a signed 32-bit `game_item_id` paired with an unsigned 32-bit `appid` for item lookups.
+Preserve the sign in local storage and the outbound financial record.
+
 Optional dimensions include `combined_discount_id` and `view_grant_partnerid`.
 Money: `base_price`/`sale_price` are local-currency cents; `*_usd` values are decimal strings
 with four fractional digits. Preserve precision. Fields vary by category; absence is not zero.
@@ -549,13 +552,21 @@ http get $"https://partner.steam-api.com/IPartnerFinancialsService/GetAppWishlis
 Sales dates use Pacific Time; wishlist dates use GMT. Accepted date formats: `YYYY-MM-DD`,
 `YYYY/MM/DD`, `YYYYMMDD`. Pass changed-date strings unchanged into sales requests.
 
-Use the greater of the local committed watermark and the destination's acknowledged watermark.
-Start at zero when both are absent. If the destination is unavailable, continue only with an
-existing local checkpoint. An invalid checkpoint fails the batch.
+Start discovery at the greater of the locally committed watermark and the highest verified
+destination watermark. Remember destination acknowledgements across restarts, including polls
+with no changed dates. If the destination is unavailable, either stored watermark permits
+discovery. Start at zero only when the destination confirms it has no checkpoint and neither
+watermark is stored. An invalid checkpoint fails the batch.
 
-For each changed date, restart its sales cursor at zero;
-continue with `max_id` until it equals the requested cursor. Replace the entire date, including
-deleted rows. Wishlist refreshes cover open dates; closed dates need no repeated retrieval.
+For each changed date, restart its sales cursor at zero and follow `max_id` until it equals
+the requested cursor. Reject duplicate sales aggregates within a date using
+[Valve's identifying fields](https://partner.steamgames.com/doc/webapi/IPartnerFinancialsService#GetDetailedSales).
+Lookup metadata can arrive on a final page without sales. Before replacing any dates, check
+the local checkpoint and discovery starting point again under the write lock. Discard stale
+collections and let the next poll rediscover the changes.
+
+Replace the entire date, including deleted rows. Wishlist refreshes cover open dates.
+Closed dates need no repeated retrieval.
 
 Financial ingestion commits replacements, the partner checkpoint, the complete
 [envelope sequence](../../../meridian-store/README.md#steam-financial-envelopes) and successful

@@ -37,6 +37,14 @@ impl SteamIngest for SqliteSteamIngest {
          .transpose()
    }
 
+   async fn observe_destination_watermark(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+      verified: Option<u64>,
+   ) -> Result<Option<u64>, OutboxError> {
+      queries::observe_destination_watermark(transaction, verified).await
+   }
+
    async fn insert_watermark(
       &self,
       transaction: &mut SqliteTransaction<'_>,

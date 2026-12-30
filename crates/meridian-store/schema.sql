@@ -105,6 +105,14 @@ CREATE TABLE IF NOT EXISTS mer_delivery_state (
     name              TEXT NOT NULL
 );
 
+-- Acknowledged destination progress is independent of locally collected sales.
+CREATE TABLE IF NOT EXISTS steam_destination_highwatermark (
+    destination_highwatermark_id INTEGER PRIMARY KEY CHECK (
+        destination_highwatermark_id = 1
+    ),
+    value                        TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS steam_partner_highwatermark (
     partner_highwatermark_id INTEGER PRIMARY KEY,
     previous_value           TEXT NOT NULL,

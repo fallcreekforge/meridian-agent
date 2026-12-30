@@ -4,6 +4,7 @@ use std::{
    cmp::Ordering,
    collections::{
       HashMap,
+      HashSet,
       hash_map::Entry,
    },
    hash::Hash,
@@ -112,7 +113,7 @@ pub struct DetailedSalesResult {
    pub packageid:                     Option<u32>,
    pub bundleid:                      Option<u32>,
    pub appid:                         Option<u32>,
-   pub game_item_id:                  Option<u32>,
+   pub game_item_id:                  Option<i32>,
    pub package_sale_type:             Option<String>,
    pub key_request_id:                Option<u32>,
    pub platform:                      Option<String>,
@@ -141,6 +142,47 @@ pub struct DetailedSalesResult {
    pub avg_sale_price_usd:            Option<String>,
    pub primary_appid:                 Option<u32>,
    pub additional_revenue_share_tier: Option<i32>,
+}
+
+/// Valve's unique identifying fields for a detailed sales aggregate.
+/// Each collector validates and scopes its own date.
+#[derive(Eq, Hash, PartialEq)]
+struct AggregateKey {
+   partnerid:            u32,
+   line_item_type:       String,
+   packageid:            Option<u32>,
+   bundleid:             Option<u32>,
+   appid:                Option<u32>,
+   game_item_id:         Option<i32>,
+   package_sale_type:    Option<String>,
+   key_request_id:       Option<u32>,
+   platform:             Option<String>,
+   country_code:         Option<String>,
+   base_price:           Option<u64>,
+   sale_price:           Option<u64>,
+   currency:             Option<String>,
+   combined_discount_id: Option<u32>,
+}
+
+impl From<&DetailedSalesResult> for AggregateKey {
+   fn from(row: &DetailedSalesResult) -> Self {
+      Self {
+         partnerid:            row.partnerid,
+         line_item_type:       row.line_item_type.clone(),
+         packageid:            row.packageid,
+         bundleid:             row.bundleid,
+         appid:                row.appid,
+         game_item_id:         row.game_item_id,
+         package_sale_type:    row.package_sale_type.clone(),
+         key_request_id:       row.key_request_id,
+         platform:             row.platform.clone(),
+         country_code:         row.country_code.clone(),
+         base_price:           row.base_price,
+         sale_price:           row.sale_price,
+         currency:             row.currency.clone(),
+         combined_discount_id: row.combined_discount_id,
+      }
+   }
 }
 
 #[derive(Deserialize, Eq, PartialEq)]
@@ -191,7 +233,7 @@ pub struct CombinedDiscountInfo {
 #[derive(Deserialize, Eq, PartialEq)]
 pub struct GameItemInfo {
    pub appid:                 u32,
-   pub game_item_id:          u32,
+   pub game_item_id:          i32,
    pub game_item_description: String,
    pub game_item_category:    String,
 }
@@ -221,7 +263,7 @@ pub(super) struct DetailedSales {
    bundles:            HashMap<u32, BundleInfo>,
    discounts:          HashMap<i32, DiscountInfo>,
    combined_discounts: HashMap<u32, CombinedDiscountInfo>,
-   game_items:         HashMap<(u32, u32), GameItemInfo>,
+   game_items:         HashMap<(u32, i32), GameItemInfo>,
    countries:          HashMap<String, CountryInfo>,
    partners:           HashMap<u32, PartnerInfo>,
 }
@@ -339,10 +381,19 @@ impl DetailedSales {
       Ok(SteamSalesDate { date, rows })
    }
 
-   fn append(&mut self, page: DetailedSalesPage) -> Result<(), SteamError> {
+   fn append(
+      &mut self,
+      page: DetailedSalesPage,
+      seen: &mut HashSet<AggregateKey>,
+   ) -> Result<(), SteamError> {
       if let Some(rows) = page.results {
-         if rows.iter().any(|row| row.date != self.date) {
-            return Err(SteamClientError::InvalidResponse.into());
+         for row in &rows {
+            if row.date != self.date {
+               return Err(SteamClientError::InvalidResponse.into());
+            }
+            if !seen.insert(AggregateKey::from(row)) {
+               return Err(SteamError::DuplicateSalesAggregate);
+            }
          }
          self.results.extend(rows);
       }
@@ -431,6 +482,7 @@ pub(super) async fn collect_detailed_sales(
       ..DetailedSales::default()
    };
    let mut cursor = 0;
+   let mut seen = HashSet::new();
    loop {
       let page = client.get_detailed_sales(key, &sales.date, cursor).await?;
       let next = page.max_id;
@@ -440,11 +492,11 @@ pub(super) async fn collect_detailed_sales(
             return Err(SteamClientError::InvalidResponse.into());
          },
          Ordering::Equal => {
-            sales.append(page)?;
+            sales.append(page, &mut seen)?;
             return Ok(sales);
          },
          Ordering::Greater => {
-            sales.append(page)?;
+            sales.append(page, &mut seen)?;
             cursor = next;
          },
       }

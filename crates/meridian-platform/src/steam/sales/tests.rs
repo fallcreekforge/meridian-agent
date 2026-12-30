@@ -1,5 +1,8 @@
 use std::{
-   collections::VecDeque,
+   collections::{
+      HashSet,
+      VecDeque,
+   },
    env,
    fs,
    process,
@@ -11,6 +14,7 @@ use meridian_store::{
    BatchOutcome,
    BatchProcessHandler,
    BatchProcessType,
+   Ingest as _,
    Outbox,
    Platform,
    SqliteSteamIngest,
@@ -112,8 +116,8 @@ async fn merges_all_lookups_and_keeps_rows_until_the_cursor_repeats() {
    assert_eq!(sales.packages[&123].package_name, "Deluxe");
    assert_eq!(sales.bundles[&777].bundle_name, "Bundle");
    assert_eq!(sales.apps[&999].app_name, "A");
-   assert_eq!(sales.game_items[&(999, 1)].game_item_description, "A");
-   assert_eq!(sales.game_items[&(1099, 1)].game_item_description, "B");
+   assert_eq!(sales.game_items[&(999, 1_i32)].game_item_description, "A");
+   assert_eq!(sales.game_items[&(1099, 1_i32)].game_item_description, "B");
    assert_eq!(sales.countries["AU"].region, "Oceania");
    assert_eq!(sales.key_requests[&7100].game_code_id, None);
    let component = sales.combined_discounts[&8888].discount_ids[0];
@@ -153,6 +157,81 @@ fn equivalent_steam_dates_share_a_storage_key() {
    for date in ["", "2025/05-01", "20250x01", "2025/05/01T00:00:00"] {
       storage_date(date).unwrap_err();
    }
+}
+
+#[tokio::test]
+async fn negative_game_item_id_survives_lookup_storage_and_enqueue() {
+   let sales = collect(&[
+      (
+         0,
+         r#"{"response":{
+         "results":[{"partnerid":10500,"date":"2025/05/01","line_item_type":"MicroTxn",
+                     "appid":1099,"game_item_id":-1}],
+         "app_info":[{"appid":1099,"app_name":"Synthetic game"}],
+         "max_id":7
+      }}"#,
+      ),
+      (
+         7,
+         r#"{"response":{
+         "game_item_info":[{"appid":1099,"game_item_id":-1,
+                            "game_item_description":"Item","game_item_category":"X"}],
+         "max_id":7
+      }}"#,
+      ),
+   ])
+   .await
+   .unwrap()
+   .flatten()
+   .unwrap();
+
+   let path = env::temp_dir().join(format!("meridian-negative-item-{}.db", process::id()));
+   fs::File::create_new(&path).unwrap();
+   let outbox = Outbox::open(&path).await.unwrap();
+   let mut transaction = outbox.begin_write().await.unwrap();
+   sqlx::query(
+      "INSERT INTO mer_agent_registration VALUES
+       (1, 'synthetic', '00000000-0000-4000-8000-000000000001')",
+   )
+   .execute(&mut *transaction)
+   .await
+   .unwrap();
+   let batch = BatchProcessHandler
+      .open_batch_process(
+         &mut transaction,
+         Platform::Steam,
+         BatchProcessType::FinancialIngestion,
+      )
+      .await
+      .unwrap();
+   SqliteSteamIngest
+      .replace_sales_date(&mut transaction, batch.id, &sales)
+      .await
+      .unwrap();
+   SqliteSteamIngest
+      .insert_watermark(&mut transaction, batch.id, 0, 1)
+      .await
+      .unwrap();
+   let names = HashSet::from([String::from("Synthetic game")]);
+   SqliteSteamIngest
+      .enqueue_messages(&mut transaction, batch, &names)
+      .await
+      .unwrap();
+   let record: (i32, i32, String) = sqlx::query_as(
+      "SELECT s.game_item_id, json_extract(r.value, '$.game_item_id'),
+              json_extract(r.value, '$.game_item_description')
+       FROM steam_detailed_sales_result s
+       JOIN mer_outbox_message m ON m.source_batch_process_id = s.batch_process_id
+       JOIN json_each(m.payload,
+            '$.payload.steam_financials.applications[0].dates[0].operation.records') r",
+   )
+   .fetch_one(&mut *transaction)
+   .await
+   .unwrap();
+   assert_eq!(record, (-1_i32, -1_i32, String::from("Item")));
+   transaction.rollback().await.unwrap();
+   drop(outbox);
+   let _ = fs::remove_file(path);
 }
 
 #[tokio::test]
@@ -335,4 +414,59 @@ async fn validates_page_structure_and_date_before_accepting_completion() {
       .unwrap();
    assert_eq!(empty.date, DATE);
    assert!(empty.results.is_empty());
+}
+
+#[tokio::test]
+async fn rejects_repeated_aggregates_even_when_totals_or_cursors_change() {
+   let first = r#"{"response":{"max_id":7,"results":[
+      {"partnerid":10500,"date":"2025/05/01","line_item_type":"MicroTxn",
+       "appid":1099,"game_item_id":1,"gross_units_sold":2}
+   ]}}"#;
+   let changed = r#"{"response":{"max_id":8,"results":[
+      {"partnerid":"10500","date":"2025/05/01","line_item_type":"MicroTxn",
+       "appid":1099,"game_item_id":1,"gross_units_sold":3}
+   ]}}"#;
+   for second in [first, changed] {
+      assert!(matches!(
+         collect(&[(0, first), (7, second)]).await,
+         Err(SteamError::DuplicateSalesAggregate)
+      ));
+   }
+   let same_page = r#"{"response":{"max_id":0,"results":[
+      {"partnerid":10500,"date":"2025/05/01","line_item_type":"Package","packageid":123},
+      {"partnerid":10500,"date":"2025/05/01","line_item_type":"Package","packageid":123}
+   ]}}"#;
+   assert!(matches!(
+      collect(&[(0, same_page)]).await,
+      Err(SteamError::DuplicateSalesAggregate)
+   ));
+}
+
+#[tokio::test]
+async fn accepts_distinct_prices_and_discounts_and_terminal_lookup_metadata() {
+   let first = r#"{"response":{"max_id":7,"results":[
+      {"partnerid":10500,"date":"2025/05/01","line_item_type":"Package","packageid":123,
+       "primary_appid":999,"sale_price":"1995","combined_discount_id":8888},
+      {"partnerid":10500,"date":"2025/05/01","line_item_type":"Package","packageid":123,
+       "primary_appid":999,"sale_price":"1996","combined_discount_id":8888}
+   ]}}"#;
+   let second = r#"{"response":{"max_id":8,"results":[
+      {"partnerid":10500,"date":"2025/05/01","line_item_type":"Package","packageid":123,
+       "primary_appid":999,"sale_price":1995,"combined_discount_id":8889}
+   ]}}"#;
+   let last = r#"{"response":{"max_id":8,
+      "package_info":[{"packageid":123,"package_name":"Deluxe"}]
+   }}"#;
+   let sales = collect(&[(0, first), (7, second), (8, last)])
+      .await
+      .unwrap()
+      .flatten()
+      .unwrap();
+   assert_eq!(sales.rows.len(), 3);
+   assert!(
+      sales
+         .rows
+         .iter()
+         .all(|row| row.package_name.as_deref() == Some("Deluxe"))
+   );
 }

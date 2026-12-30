@@ -152,7 +152,7 @@ async fn whole_dates_and_fragments_share_a_single_batch_sequence() {
          },
       }
    }
-   assert_eq!(reconstructed, [1, 2, 3, 4, 5]);
+   assert_eq!(reconstructed, [1_i32, 2_i32, 3_i32, 4_i32, 5_i32]);
    outbox.pool.close().await;
 }
 

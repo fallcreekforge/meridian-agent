@@ -85,10 +85,11 @@ It carries credentials and lets the producer check out a connection for ad-hoc
 SQL or begin a write transaction from the engine's outbox. The engine passes the context at
 the start of each poll. The context encapsulates the outbox reference. `SteamSource` owns an
 injected `SteamClient`, `SteamDestination`, `Box<dyn SteamIngest>`, and `BatchProcessHandler`.
-`SteamIngest` extends `Ingest` with Steam partner checkpoint reads, writes and sales date replacement. `SqliteSteamIngest`
-implements both traits. Batch operations, ad-hoc SQL, and `Ingest::enqueue_messages` can share the caller's
-transaction. Opening a batch returns a `BatchProcessIdentity` with the local integer primary
-key and a UUIDv4 stored as 16 bytes in the same row. Local foreign keys use the integer.
+`SteamIngest` extends `Ingest` with partner checkpoints, destination acknowledgements and
+sales date replacement. `SqliteSteamIngest` implements both traits. Batch operations, ad-hoc
+SQL and `Ingest::enqueue_messages` can share the caller's transaction. Opening a batch
+returns a `BatchProcessIdentity` with the local integer primary key and a UUIDv4 stored
+as 16 bytes in the same row. Local foreign keys use the integer.
 Each outbox message has its own delivery ID. Closing requires an open status and a missing end time.
 
 `SteamSource::poll` delegates to `financial_ingestion`, which opens and commits its own
@@ -96,7 +97,12 @@ financial batch before collection and closes it in a separate transaction.
 `SteamWebApiClient` implements `GetChangedDatesForPartner` and `GetDetailedSales`. The Steam-specific destination
 contract supplies the acknowledged watermark. The adapter releases its local connection before
 making network requests. A failed batch links a sanitized error code and message in the same
-transaction as the end time. Discovery never writes a checkpoint.
+transaction as the end time.
+
+The source persists the highest verified destination acknowledgement separately from the
+local ingestion checkpoint. It can use either stored value when the destination is unavailable.
+With both available, it uses the greater value. It retains the original local checkpoint and
+discovery start for comparison under the finalization write lock.
 
 When the watermark advances, `collect_changed_dates` uses `buffer_unordered` to run up to
 four date collectors per financial batch. Each completion frees a slot for another date.
@@ -104,12 +110,14 @@ The first error drops the remaining futures. No collection tasks outlive the pol
 
 `collect_detailed_sales` starts each date at zero, follows the returned cursor sequentially,
 and includes the page that repeats the requested cursor. It accumulates rows and nine lookup
-maps per date in memory. A decreasing cursor, a row from another date, or conflicting values
-for one lookup key fail the batch. Once pagination completes, `DetailedSales::flatten` combines
-the rows and lookup values into a `SteamSalesDate`. Missing application attribution fails the
-batch. The adapter retains all dates in memory until collection completes.
+maps per date in memory. A decreasing cursor, a row from another date, a repeated aggregate
+key or conflicting values for one lookup key fail the batch. Once pagination completes,
+`DetailedSales::flatten` combines the rows and lookup values into a `SteamSalesDate`.
+Missing application attribution fails the batch. The adapter retains all dates in memory
+until collection completes.
 
-After discovery advances, `finalize_financial_data` writes all partner sales dates in calendar
+After discovery advances, `finalize_financial_data` rejects a stale collection before replacing
+any dates, even if the collection ends at a higher watermark. It writes partner sales dates in calendar
 order and stores the requested and returned watermarks. It queues the selected applications'
 financial operations and closes the batch successfully in that same transaction. A failure
 rolls back these writes before the source records the failed batch. A verified empty date
@@ -145,16 +153,19 @@ SteamSource::poll (injected source)
   └──► financial_ingestion
          ├──► BatchProcessHandler → open financial batch with local ID and UUID → commit
          ├──► collect_financial_data
-         │      ├──► dyn SteamIngest → committed_watermark (SqliteSteamIngest or test substitute)
-         │      ├──► SteamDestination → acknowledged watermark or offline fallback
+         │      ├──► SteamDestination → request verified progress
+         │      ├──► discovery_checkpoint → short write transaction
+         │      │      ├──► dyn SteamIngest → read local checkpoint and retain highest acknowledgement
+         │      │      └──► choose discovery start → commit before Steam requests
          │      ├──► SteamClient → GetChangedDatesForPartner
          │      └──► advanced → collect_changed_dates → up to 4 concurrent dates
          │             └──► collect_detailed_sales → SteamClient → GetDetailedSales
-         │                    └──► append rows and merge lookups until max_id = highwatermark_id
+         │                    └──► check aggregate keys and merge lookups until max_id = highwatermark_id
          │                           └──► flatten → SteamSalesDate
          ├──► finalize_financial_data → one transaction
          │      ├──► unchanged, no dates → close successful_no_change → commit
          │      └──► advanced
+         │             ├──► recheck local progress and discovery start under the write lock
          │             ├──► replace_sales_date → record count and replace partner sales for each date
          │             ├──► insert_watermark → discovery range
          │             ├──► enqueue_messages → resolve names and verify partner counts

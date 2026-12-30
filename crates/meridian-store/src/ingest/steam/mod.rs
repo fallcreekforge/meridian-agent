@@ -28,6 +28,14 @@ pub trait SteamIngest: Ingest {
       connection: &mut sqlx::SqliteConnection,
    ) -> Result<Option<u64>, OutboxError>;
 
+   /// Return the highest verified destination checkpoint, recording a newer
+   /// observation under the writer lock. Pass `None` to read without updating.
+   async fn observe_destination_watermark(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+      verified: Option<u64>,
+   ) -> Result<Option<u64>, OutboxError>;
+
    /// Store the discovery range alongside the complete collection.
    async fn insert_watermark(
       &self,

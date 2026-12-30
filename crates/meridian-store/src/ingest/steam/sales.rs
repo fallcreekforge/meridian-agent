@@ -29,7 +29,7 @@ pub struct SteamSale {
    pub bundle_name:                   Option<String>,
    pub app_id:                        Option<u32>,
    pub app_name:                      Option<String>,
-   pub game_item_id:                  Option<u32>,
+   pub game_item_id:                  Option<i32>,
    pub game_item_description:         Option<String>,
    pub game_item_category:            Option<String>,
    pub package_sale_type:             Option<String>,

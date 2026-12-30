@@ -15,6 +15,7 @@ use meridian_store::{
    BatchProcessType,
    OutboxError,
    Platform,
+   SqliteTransaction,
    SteamIngest,
    SteamSalesDate,
 };
@@ -53,8 +54,12 @@ pub enum SteamError {
    Client(#[from] SteamClientError),
    #[error("Steam returned watermark {steam} below Meridian watermark {meridian}.")]
    WatermarkRegression { steam: u64, meridian: u64 },
+   #[error("Steam financial progress changed during collection. Retry from the new checkpoint.")]
+   StaleCollection,
    #[error("Steam returned a sales cursor below the requested cursor.")]
    CursorRegression,
+   #[error("Steam returned the same sales aggregate more than once for a date.")]
+   DuplicateSalesAggregate,
    #[error("Steam returned conflicting lookup values for the same date and identifier.")]
    ConflictingLookup,
    #[error("Steam did not identify an application for a sales row.")]
@@ -74,7 +79,9 @@ impl SteamError {
          Self::Client(SteamClientError::Rejected) => "STEAM_REQUEST_REJECTED",
          Self::Client(SteamClientError::InvalidResponse) => "STEAM_INVALID_RESPONSE",
          Self::WatermarkRegression { .. } => "STEAM_WATERMARK_REGRESSION",
+         Self::StaleCollection => "STEAM_STALE_COLLECTION",
          Self::CursorRegression => "STEAM_CURSOR_REGRESSION",
+         Self::DuplicateSalesAggregate => "STEAM_DUPLICATE_SALES_AGGREGATE",
          Self::ConflictingLookup => "STEAM_CONFLICTING_LOOKUP",
          Self::MissingSalesApplication => "STEAM_MISSING_SALES_APPLICATION",
          Self::Persistence(OutboxError::EnvelopeTooLarge) => "STEAM_ENVELOPE_TOO_LARGE",
@@ -104,10 +111,16 @@ pub trait SteamDestination: Send + Sync {
    async fn committed_watermark(&self) -> Result<Option<u64>, DestinationWatermarkError>;
 }
 
+#[derive(Eq, PartialEq)]
+struct DiscoveryCheckpoint {
+   local:    Option<u64>,
+   previous: Option<u64>,
+}
+
 struct FinancialCollection {
-   previous: u64,
-   next:     u64,
-   dates:    Vec<SteamSalesDate>,
+   checkpoint: DiscoveryCheckpoint,
+   next:       u64,
+   dates:      Vec<SteamSalesDate>,
 }
 
 /// A Steam platform source with an injected client and store handles.
@@ -142,7 +155,8 @@ impl SteamSource {
       &self,
       context: &ProducerContext<'_>,
    ) -> Result<Option<FinancialCollection>, SteamError> {
-      let meridian = self.meridian_watermark(context).await?;
+      let checkpoint = self.discovery_checkpoint(context).await?;
+      let meridian = checkpoint.previous.unwrap_or_default();
       let key = context.credential_store.get(CredentialKey::SteamFinancial);
       let changes = self
          .client
@@ -170,7 +184,7 @@ impl SteamSource {
             // completion order.
             dates.sort_unstable_by(|left, right| left.date.cmp(&right.date));
             Ok(Some(FinancialCollection {
-               previous: meridian,
+               checkpoint,
                next: changes.result_highwatermark,
                dates,
             }))
@@ -178,25 +192,50 @@ impl SteamSource {
       }
    }
 
-   async fn meridian_watermark(&self, context: &ProducerContext<'_>) -> Result<u64, SteamError> {
-      let local = {
-         let mut connection = context
-            .connection()
-            .await
-            .map_err(SteamError::LocalWatermark)?;
-         self
-            .ingest
-            .committed_watermark(&mut connection)
-            .await
-            .map_err(SteamError::LocalWatermark)?
+   async fn discovery_checkpoint(
+      &self,
+      context: &ProducerContext<'_>,
+   ) -> Result<DiscoveryCheckpoint, SteamError> {
+      let (verified, offline) = match self.destination.committed_watermark().await {
+         Ok(value) => (value, false),
+         Err(DestinationWatermarkError::Unavailable) => (None, true),
+         Err(error) => return Err(error.into()),
       };
-      match self.destination.committed_watermark().await {
-         Ok(destination) => Ok(local.max(destination).unwrap_or_default()),
-         Err(DestinationWatermarkError::Unavailable) => {
-            local.ok_or_else(|| DestinationWatermarkError::Unavailable.into())
-         },
-         Err(error) => Err(error.into()),
+      // Retain verified progress even when discovery reports no changes or a
+      // later request fails. Release the write lock before contacting Steam.
+      let mut transaction = context
+         .begin_write()
+         .await
+         .map_err(SteamError::Persistence)?;
+      let checkpoint = self.read_checkpoint(&mut transaction, verified).await?;
+      if offline && checkpoint.previous.is_none() {
+         return Err(DestinationWatermarkError::Unavailable.into());
       }
+      transaction
+         .commit()
+         .await
+         .map_err(OutboxError::from)
+         .map_err(SteamError::Persistence)?;
+      Ok(checkpoint)
+   }
+
+   async fn read_checkpoint(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+      verified: Option<u64>,
+   ) -> Result<DiscoveryCheckpoint, SteamError> {
+      let local = self
+         .ingest
+         .committed_watermark(transaction)
+         .await
+         .map_err(SteamError::LocalWatermark)?;
+      let acknowledged = self
+         .ingest
+         .observe_destination_watermark(transaction, verified)
+         .await
+         .map_err(SteamError::LocalWatermark)?;
+      let previous = local.max(acknowledged);
+      Ok(DiscoveryCheckpoint { local, previous })
    }
 
    async fn finalize_financial_data(
@@ -210,6 +249,12 @@ impl SteamSource {
          .await
          .map_err(SteamError::Persistence)?;
       let outcome = if let Some(collection) = collection {
+         // BEGIN IMMEDIATE excludes other writers from this check through
+         // commit. Reject any overlap, even if our ending watermark is higher.
+         let current = self.read_checkpoint(&mut transaction, None).await?;
+         if current != collection.checkpoint {
+            return Err(SteamError::StaleCollection);
+         }
          for date in collection.dates {
             self
                .ingest
@@ -222,7 +267,7 @@ impl SteamSource {
             .insert_watermark(
                &mut transaction,
                batch.id,
-               collection.previous,
+               collection.checkpoint.previous.unwrap_or_default(),
                collection.next,
             )
             .await

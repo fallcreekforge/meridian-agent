@@ -39,6 +39,38 @@ pub(super) async fn committed_watermark(
    .await
 }
 
+pub(super) async fn observe_destination_watermark(
+   transaction: &mut SqliteTransaction<'_>,
+   verified: Option<u64>,
+) -> Result<Option<u64>, OutboxError> {
+   let stored: Option<String> = sqlx::query_scalar(
+      "SELECT value FROM steam_destination_highwatermark WHERE destination_highwatermark_id = 1",
+   )
+   .fetch_optional(&mut **transaction)
+   .await?;
+   // Compare in Rust to preserve the entire unsigned range stored as text.
+   let previous = stored
+      .map(|value| {
+         value
+            .parse::<u64>()
+            .map_err(|_| OutboxError::InvalidSteamWatermark)
+      })
+      .transpose()?;
+   if let Some(value) = verified
+      && verified > previous
+   {
+      sqlx::query(
+         "INSERT INTO steam_destination_highwatermark (destination_highwatermark_id, value)
+          VALUES (1, ?1) ON CONFLICT (destination_highwatermark_id)
+          DO UPDATE SET value = excluded.value",
+      )
+      .bind(value.to_string())
+      .execute(&mut **transaction)
+      .await?;
+   }
+   Ok(previous.max(verified))
+}
+
 pub(super) async fn replace_sales_date(
    transaction: &mut SqliteTransaction<'_>,
    batch_process_id: i64,

@@ -9,6 +9,8 @@ use std::{
    fs,
    path::PathBuf,
    process,
+   sync::Arc,
+   time::Duration,
 };
 
 use async_trait::async_trait;
@@ -46,6 +48,10 @@ use meridian_store::{
    SqliteTransaction,
    SteamIngest,
    SteamSalesDate,
+};
+use tokio::{
+   sync::Barrier,
+   time::timeout,
 };
 
 struct Credentials(SecretString);
@@ -87,6 +93,14 @@ impl SteamIngest for FixedWatermark {
       _connection: &mut sqlx::SqliteConnection,
    ) -> Result<Option<u64>, OutboxError> {
       Ok(Some(self.0))
+   }
+
+   async fn observe_destination_watermark(
+      &self,
+      _transaction: &mut SqliteTransaction<'_>,
+      verified: Option<u64>,
+   ) -> Result<Option<u64>, OutboxError> {
+      Ok(verified)
    }
 
    async fn insert_watermark(
@@ -242,10 +256,12 @@ async fn poll_uses_the_greatest_committed_watermark_without_advancing_it() {
    checkpoint(&outbox, "10", Some(BatchOutcome::Successful)).await;
    checkpoint(&outbox, "999", None).await;
    for (destination, expected) in [
-      (Ok(Some(12)), 12),
       (Ok(Some(8)), 10),
-      (Ok(None), 10),
       (Err(DestinationWatermarkError::Unavailable), 10),
+      (Ok(Some(12)), 12),
+      (Ok(Some(9)), 12),
+      (Ok(None), 12),
+      (Err(DestinationWatermarkError::Unavailable), 12),
    ] {
       source(destination, Some(expected), Some(expected), &[])
          .poll(ProducerContext::new(&credentials, &outbox, &names))
@@ -303,6 +319,192 @@ async fn register(outbox: &Outbox) {
    .execute(&mut *outbox.connection().await.unwrap())
    .await
    .unwrap();
+}
+
+#[tokio::test]
+async fn a_verified_destination_floor_survives_reopen_with_or_without_local_collection() {
+   let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+   let names = HashSet::from([String::from("Synthetic game")]);
+   for local in [None, Some(10_u64)] {
+      let (database, outbox) = Database::open("offline").await;
+      register(&outbox).await;
+      if let Some(value) = local {
+         checkpoint(&outbox, &value.to_string(), Some(BatchOutcome::Successful)).await;
+      }
+      source(Ok(Some(12)), Some(12), Some(12), &[])
+         .poll(ProducerContext::new(&credentials, &outbox, &names))
+         .await
+         .unwrap();
+      drop(outbox);
+
+      let reopened = Outbox::open(database.0.join("test.db")).await.unwrap();
+      assert_eq!(
+         SqliteSteamIngest
+            .committed_watermark(&mut reopened.connection().await.unwrap())
+            .await
+            .unwrap(),
+         local
+      );
+      source(
+         Err(DestinationWatermarkError::Unavailable),
+         Some(12),
+         Some(13),
+         &["2025/05/04"],
+      )
+      .poll(ProducerContext::new(&credentials, &reopened, &names))
+      .await
+      .unwrap();
+      let ranges: Vec<(i64, i64)> = sqlx::query_as(
+         "SELECT json_extract(payload, '$.payload.steam_financials.previous_highwatermark'),
+                 json_extract(payload, '$.payload.steam_financials.highwatermark')
+          FROM mer_outbox_message",
+      )
+      .fetch_all(&mut *reopened.connection().await.unwrap())
+      .await
+      .unwrap();
+      assert_eq!(ranges, [(12, 13)]);
+   }
+}
+
+struct OverlappingClient {
+   pause: Option<Arc<Barrier>>,
+   next:  u64,
+}
+
+#[async_trait]
+impl SteamClient for OverlappingClient {
+   async fn get_changed_dates_for_partner(
+      &self,
+      _key: &SecretString,
+      highwatermark: u64,
+   ) -> Result<ChangedDates, SteamClientError> {
+      assert_eq!(highwatermark, 10);
+      if let Some(ref pause) = self.pause {
+         pause.wait().await;
+         pause.wait().await;
+      }
+      Ok(ChangedDates {
+         dates:                vec![String::from("2025/05/04")],
+         result_highwatermark: self.next,
+      })
+   }
+
+   async fn get_detailed_sales(
+      &self,
+      _key: &SecretString,
+      date: &str,
+      highwatermark_id: u64,
+   ) -> Result<DetailedSalesPage, SteamClientError> {
+      assert_eq!(date, "2025/05/04");
+      if highwatermark_id == 1 {
+         return Ok(DetailedSalesPage {
+            max_id: 1,
+            ..DetailedSalesPage::default()
+         });
+      }
+      let page = format!(
+         r#"{{"max_id":1,"results":[{{"partnerid":7,"date":"2025/05/04",
+         "line_item_type":"MicroTxn","appid":42,"gross_units_sold":{}}}]}}"#,
+         self.next,
+      );
+      Ok(reqwest::Response::from(http::Response::new(page))
+         .json()
+         .await
+         .unwrap())
+   }
+}
+
+fn overlapping_source(pause: Option<Arc<Barrier>>, next: u64) -> SteamSource {
+   SteamSource::builder()
+      .client(Box::new(OverlappingClient { pause, next }))
+      .destination(Box::new(Destination(Ok(None))))
+      .ingest(Box::new(SqliteSteamIngest))
+      .batch_processes(BatchProcessHandler)
+      .build()
+}
+
+async fn assert_stale_poll(outbox: &Outbox, winner: SteamSource, late_end: u64) {
+   let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+   let names = HashSet::from([String::from("Synthetic game")]);
+   register(outbox).await;
+   checkpoint(outbox, "10", Some(BatchOutcome::Successful)).await;
+   let pause = Arc::new(Barrier::new(2));
+   let late = overlapping_source(Some(Arc::clone(&pause)), late_end);
+   let context = || ProducerContext::new(&credentials, outbox, &names);
+   let (result, ()) = timeout(Duration::from_secs(5), async {
+      tokio::join!(late.poll(context()), async {
+         pause.wait().await;
+         winner.poll(context()).await.unwrap();
+         pause.wait().await;
+      })
+   })
+   .await
+   .unwrap();
+   assert!(matches!(
+      result,
+      Err(ProducerError::Steam(SteamError::StaleCollection))
+   ));
+}
+
+#[tokio::test]
+async fn a_newer_destination_observation_alone_invalidates_an_in_flight_collection() {
+   let (_database, outbox) = Database::open("overlap-ack").await;
+   let observation = source(Ok(Some(12)), Some(12), Some(12), &[]);
+   assert_stale_poll(&outbox, observation, 13).await;
+   let mut connection = outbox.connection().await.unwrap();
+   assert_eq!(
+      SqliteSteamIngest
+         .committed_watermark(&mut connection)
+         .await
+         .unwrap(),
+      Some(10)
+   );
+   let counts: (i64, i64, String) = sqlx::query_as(
+      "SELECT (SELECT count(*) FROM mer_outbox_message),
+              (SELECT count(*) FROM steam_collected_date),
+              value FROM steam_destination_highwatermark",
+   )
+   .fetch_one(&mut *connection)
+   .await
+   .unwrap();
+   assert_eq!(counts, (0, 0, String::from("12")));
+}
+
+#[tokio::test]
+async fn stale_polls_cannot_overwrite_a_winner_even_when_their_end_is_higher() {
+   for late_end in [11, 13] {
+      let (_database, outbox) = Database::open("overlap").await;
+      let winner = overlapping_source(None, 12);
+      assert_stale_poll(&outbox, winner, late_end).await;
+      let mut connection = outbox.connection().await.unwrap();
+      assert_eq!(
+         SqliteSteamIngest
+            .committed_watermark(&mut connection)
+            .await
+            .unwrap(),
+         Some(12)
+      );
+      let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+         "SELECT s.gross_units_sold,
+                 json_extract(m.payload, '$.payload.steam_financials.previous_highwatermark'),
+                 json_extract(m.payload, '$.payload.steam_financials.highwatermark')
+          FROM steam_detailed_sales_result s JOIN mer_outbox_message m
+            ON m.source_batch_process_id = s.batch_process_id",
+      )
+      .fetch_all(&mut *connection)
+      .await
+      .unwrap();
+      assert_eq!(rows, [(12, 10, 12)]);
+      let counts: (i64, i64, i64) = sqlx::query_as(
+         "SELECT (SELECT count(*) FROM mer_outbox_message),
+                 (SELECT count(*) FROM steam_collected_date),
+                 (SELECT count(*) FROM mer_error WHERE error_code = 'STEAM_STALE_COLLECTION')",
+      )
+      .fetch_one(&mut *connection)
+      .await
+      .unwrap();
+      assert_eq!(counts, (1, 1, 1));
+   }
 }
 
 #[tokio::test]
@@ -421,7 +623,7 @@ async fn failures_end_the_batch_and_link_a_safe_error_without_advancing() {
       ),
       (
          None,
-         source(Ok(None), Some(0), Some(0), &["2025/04/28"]),
+         source(Ok(None), Some(12), Some(12), &["2025/04/28"]),
          "STEAM_INVALID_RESPONSE",
       ),
       (
