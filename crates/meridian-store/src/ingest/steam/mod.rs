@@ -18,6 +18,14 @@ pub use sales::{
    SteamSalesDate,
 };
 
+/// Highest verified acknowledgement and whether the destination has since
+/// reported a lower or missing checkpoint.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SteamDestinationCheckpoint {
+   pub acknowledged:            u64,
+   pub requires_reconciliation: bool,
+}
+
 /// Persistence operations specific to Steam collection.
 #[async_trait]
 pub trait SteamIngest: Ingest {
@@ -28,13 +36,17 @@ pub trait SteamIngest: Ingest {
       connection: &mut sqlx::SqliteConnection,
    ) -> Result<Option<u64>, OutboxError>;
 
-   /// Return the highest verified destination checkpoint, recording a newer
-   /// observation under the writer lock. Pass `None` to read without updating.
-   async fn observe_destination_watermark(
+   /// Read destination progress under the same lock used to update it.
+   async fn destination_checkpoint(
       &self,
       transaction: &mut SqliteTransaction<'_>,
-      verified: Option<u64>,
-   ) -> Result<Option<u64>, OutboxError>;
+   ) -> Result<Option<SteamDestinationCheckpoint>, OutboxError>;
+
+   async fn save_destination_checkpoint(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+      checkpoint: SteamDestinationCheckpoint,
+   ) -> Result<(), OutboxError>;
 
    /// Store the discovery range alongside the complete collection.
    async fn insert_watermark(

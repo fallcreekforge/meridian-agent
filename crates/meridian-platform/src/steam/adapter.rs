@@ -15,7 +15,7 @@ use meridian_store::{
    BatchProcessType,
    OutboxError,
    Platform,
-   SqliteTransaction,
+   SteamDestinationCheckpoint,
    SteamIngest,
    SteamSalesDate,
 };
@@ -74,6 +74,9 @@ impl SteamError {
             "DESTINATION_WATERMARK_UNAVAILABLE"
          },
          Self::Destination(DestinationWatermarkError::Invalid) => "DESTINATION_WATERMARK_INVALID",
+         Self::Destination(DestinationWatermarkError::Regression) => {
+            "DESTINATION_WATERMARK_REGRESSION"
+         },
          Self::Client(SteamClientError::Authentication) => "STEAM_AUTHENTICATION_FAILED",
          Self::Client(SteamClientError::Unavailable) => "STEAM_SERVICE_UNAVAILABLE",
          Self::Client(SteamClientError::Rejected) => "STEAM_REQUEST_REJECTED",
@@ -100,6 +103,11 @@ pub enum DestinationWatermarkError {
    Unavailable,
    #[error("The Steam destination watermark could not be verified.")]
    Invalid,
+   #[error(
+      "The destination must confirm its saved Steam checkpoint or a higher value before ingestion \
+       can resume."
+   )]
+   Regression,
 }
 
 /// Reads acknowledged financial progress for this Steam partner and collection
@@ -115,6 +123,19 @@ pub trait SteamDestination: Send + Sync {
 struct DiscoveryCheckpoint {
    local:    Option<u64>,
    previous: Option<u64>,
+}
+
+impl DiscoveryCheckpoint {
+   fn new(
+      local: Option<u64>,
+      destination: Option<SteamDestinationCheckpoint>,
+   ) -> Result<Self, SteamError> {
+      if destination.is_some_and(|saved| saved.requires_reconciliation) {
+         return Err(DestinationWatermarkError::Regression.into());
+      }
+      let previous = local.max(destination.map(|saved| saved.acknowledged));
+      Ok(Self { local, previous })
+   }
 }
 
 struct FinancialCollection {
@@ -196,46 +217,58 @@ impl SteamSource {
       &self,
       context: &ProducerContext<'_>,
    ) -> Result<DiscoveryCheckpoint, SteamError> {
-      let (verified, offline) = match self.destination.committed_watermark().await {
-         Ok(value) => (value, false),
-         Err(DestinationWatermarkError::Unavailable) => (None, true),
-         Err(error) => return Err(error.into()),
-      };
-      // Retain verified progress even when discovery reports no changes or a
-      // later request fails. Release the write lock before contacting Steam.
+      let response = self.destination.committed_watermark().await;
       let mut transaction = context
          .begin_write()
          .await
          .map_err(SteamError::Persistence)?;
-      let checkpoint = self.read_checkpoint(&mut transaction, verified).await?;
-      if offline && checkpoint.previous.is_none() {
-         return Err(DestinationWatermarkError::Unavailable.into());
-      }
+      let saved = self
+         .ingest
+         .destination_checkpoint(&mut transaction)
+         .await
+         .map_err(SteamError::LocalWatermark)?;
+      let destination = match response {
+         Ok(verified) => {
+            // A confirmed absence contradicts any prior acknowledgement.
+            // Pending messages can legitimately put local progress ahead.
+            let previous = saved.map(|checkpoint| checkpoint.acknowledged);
+            let updated = previous.max(verified).map(|acknowledged| {
+               SteamDestinationCheckpoint {
+                  acknowledged,
+                  requires_reconciliation: verified < previous,
+               }
+            });
+            if let Some(checkpoint) = updated
+               && updated != saved
+            {
+               self
+                  .ingest
+                  .save_destination_checkpoint(&mut transaction, checkpoint)
+                  .await
+                  .map_err(SteamError::Persistence)?;
+            }
+            updated
+         },
+         Err(DestinationWatermarkError::Unavailable) => saved,
+         Err(error) => return Err(error.into()),
+      };
+      let local = self
+         .ingest
+         .committed_watermark(&mut transaction)
+         .await
+         .map_err(SteamError::LocalWatermark)?;
+      // Commit a contradiction before failing this poll so an outage or a
+      // restart cannot bypass reconciliation.
       transaction
          .commit()
          .await
          .map_err(OutboxError::from)
          .map_err(SteamError::Persistence)?;
+      let checkpoint = DiscoveryCheckpoint::new(local, destination)?;
+      if response.is_err() && checkpoint.previous.is_none() {
+         return Err(DestinationWatermarkError::Unavailable.into());
+      }
       Ok(checkpoint)
-   }
-
-   async fn read_checkpoint(
-      &self,
-      transaction: &mut SqliteTransaction<'_>,
-      verified: Option<u64>,
-   ) -> Result<DiscoveryCheckpoint, SteamError> {
-      let local = self
-         .ingest
-         .committed_watermark(transaction)
-         .await
-         .map_err(SteamError::LocalWatermark)?;
-      let acknowledged = self
-         .ingest
-         .observe_destination_watermark(transaction, verified)
-         .await
-         .map_err(SteamError::LocalWatermark)?;
-      let previous = local.max(acknowledged);
-      Ok(DiscoveryCheckpoint { local, previous })
    }
 
    async fn finalize_financial_data(
@@ -251,7 +284,17 @@ impl SteamSource {
       let outcome = if let Some(collection) = collection {
          // BEGIN IMMEDIATE excludes other writers from this check through
          // commit. Reject any overlap, even if our ending watermark is higher.
-         let current = self.read_checkpoint(&mut transaction, None).await?;
+         let destination = self
+            .ingest
+            .destination_checkpoint(&mut transaction)
+            .await
+            .map_err(SteamError::LocalWatermark)?;
+         let local = self
+            .ingest
+            .committed_watermark(&mut transaction)
+            .await
+            .map_err(SteamError::LocalWatermark)?;
+         let current = DiscoveryCheckpoint::new(local, destination)?;
          if current != collection.checkpoint {
             return Err(SteamError::StaleCollection);
          }

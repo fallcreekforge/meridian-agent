@@ -48,6 +48,7 @@ pub use ingest::{
    Ingest,
    steam::{
       SqliteSteamIngest,
+      SteamDestinationCheckpoint,
       SteamDiscount,
       SteamIngest,
       SteamSale,

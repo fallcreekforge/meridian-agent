@@ -110,7 +110,10 @@ CREATE TABLE IF NOT EXISTS steam_destination_highwatermark (
     destination_highwatermark_id INTEGER PRIMARY KEY CHECK (
         destination_highwatermark_id = 1
     ),
-    value                        TEXT NOT NULL
+    value                        TEXT NOT NULL,
+    requires_reconciliation      INTEGER NOT NULL DEFAULT 0 CHECK (
+        requires_reconciliation IN (0, 1)
+    )
 );
 
 CREATE TABLE IF NOT EXISTS steam_partner_highwatermark (

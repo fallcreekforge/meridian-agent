@@ -554,9 +554,12 @@ Sales dates use Pacific Time; wishlist dates use GMT. Accepted date formats: `YY
 
 Start discovery at the greater of the locally committed watermark and the highest verified
 destination watermark. Remember destination acknowledgements across restarts, including polls
-with no changed dates. If the destination is unavailable, either stored watermark permits
-discovery. Start at zero only when the destination confirms it has no checkpoint and neither
-watermark is stored. An invalid checkpoint fails the batch.
+with no changed dates. A fresh reply below the saved acknowledgement or confirming its
+absence blocks ingestion until the destination confirms the saved value or a higher one.
+This block survives restarts and outages. Local progress can lead while deliveries are pending.
+During an outage, either stored watermark permits discovery if reconciliation is clear.
+Start at zero when the destination confirms it has no checkpoint and neither watermark
+is stored. An invalid checkpoint fails the batch.
 
 For each changed date, restart its sales cursor at zero and follow `max_id` until it equals
 the requested cursor. Reject duplicate sales aggregates within a date using

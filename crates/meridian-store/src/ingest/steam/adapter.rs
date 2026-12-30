@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use async_trait::async_trait;
 
 use super::{
+   SteamDestinationCheckpoint,
    SteamIngest,
    SteamSalesDate,
    envelopes::EnvelopeBatch,
@@ -37,12 +38,19 @@ impl SteamIngest for SqliteSteamIngest {
          .transpose()
    }
 
-   async fn observe_destination_watermark(
+   async fn destination_checkpoint(
       &self,
       transaction: &mut SqliteTransaction<'_>,
-      verified: Option<u64>,
-   ) -> Result<Option<u64>, OutboxError> {
-      queries::observe_destination_watermark(transaction, verified).await
+   ) -> Result<Option<SteamDestinationCheckpoint>, OutboxError> {
+      queries::destination_checkpoint(transaction).await
+   }
+
+   async fn save_destination_checkpoint(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+      checkpoint: SteamDestinationCheckpoint,
+   ) -> Result<(), OutboxError> {
+      queries::save_destination_checkpoint(transaction, checkpoint).await
    }
 
    async fn insert_watermark(

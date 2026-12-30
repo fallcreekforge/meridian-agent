@@ -100,9 +100,11 @@ making network requests. A failed batch links a sanitized error code and message
 transaction as the end time.
 
 The source persists the highest verified destination acknowledgement separately from the
-local ingestion checkpoint. It can use either stored value when the destination is unavailable.
-With both available, it uses the greater value. It retains the original local checkpoint and
-discovery start for comparison under the finalization write lock.
+local ingestion checkpoint. A destination response below that acknowledgement or confirming
+its absence sets a durable reconciliation flag. The source rejects discovery, offline retries
+and in-flight writes until the destination confirms at least the saved acknowledgement.
+Otherwise, discovery uses the greater of the stored values, even during a destination outage.
+The source rechecks both local progress and the discovery start under the finalization write lock.
 
 When the watermark advances, `collect_changed_dates` uses `buffer_unordered` to run up to
 four date collectors per financial batch. Each completion frees a slot for another date.
@@ -155,8 +157,9 @@ SteamSource::poll (injected source)
          ├──► collect_financial_data
          │      ├──► SteamDestination → request verified progress
          │      ├──► discovery_checkpoint → short write transaction
-         │      │      ├──► dyn SteamIngest → read local checkpoint and retain highest acknowledgement
-         │      │      └──► choose discovery start → commit before Steam requests
+         │      │      ├──► dyn SteamIngest → compare reply with saved acknowledgement
+         │      │      └──► commit acknowledgement and reconciliation state
+         │      ├──► reconciliation required → fail before Steam requests
          │      ├──► SteamClient → GetChangedDatesForPartner
          │      └──► advanced → collect_changed_dates → up to 4 concurrent dates
          │             └──► collect_detailed_sales → SteamClient → GetDetailedSales
@@ -165,7 +168,7 @@ SteamSource::poll (injected source)
          ├──► finalize_financial_data → one transaction
          │      ├──► unchanged, no dates → close successful_no_change → commit
          │      └──► advanced
-         │             ├──► recheck local progress and discovery start under the write lock
+         │             ├──► recheck reconciliation state and progress under the write lock
          │             ├──► replace_sales_date → record count and replace partner sales for each date
          │             ├──► insert_watermark → discovery range
          │             ├──► enqueue_messages → resolve names and verify partner counts

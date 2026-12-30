@@ -11,7 +11,10 @@ use sqlx::{
    sqlite::SqliteRow,
 };
 
-use super::SteamSalesDate;
+use super::{
+   SteamDestinationCheckpoint,
+   SteamSalesDate,
+};
 use crate::{
    BatchProcessIdentity,
    FinancialRecordV1,
@@ -39,36 +42,43 @@ pub(super) async fn committed_watermark(
    .await
 }
 
-pub(super) async fn observe_destination_watermark(
+pub(super) async fn destination_checkpoint(
    transaction: &mut SqliteTransaction<'_>,
-   verified: Option<u64>,
-) -> Result<Option<u64>, OutboxError> {
-   let stored: Option<String> = sqlx::query_scalar(
-      "SELECT value FROM steam_destination_highwatermark WHERE destination_highwatermark_id = 1",
+) -> Result<Option<SteamDestinationCheckpoint>, OutboxError> {
+   let stored: Option<(String, bool)> = sqlx::query_as(
+      "SELECT value, requires_reconciliation FROM steam_destination_highwatermark
+       WHERE destination_highwatermark_id = 1",
    )
    .fetch_optional(&mut **transaction)
    .await?;
-   // Compare in Rust to preserve the entire unsigned range stored as text.
-   let previous = stored
-      .map(|value| {
-         value
-            .parse::<u64>()
-            .map_err(|_| OutboxError::InvalidSteamWatermark)
+   stored
+      .map(|(value, requires_reconciliation)| {
+         Ok(SteamDestinationCheckpoint {
+            acknowledged: value
+               .parse()
+               .map_err(|_| OutboxError::InvalidSteamWatermark)?,
+            requires_reconciliation,
+         })
       })
-      .transpose()?;
-   if let Some(value) = verified
-      && verified > previous
-   {
-      sqlx::query(
-         "INSERT INTO steam_destination_highwatermark (destination_highwatermark_id, value)
-          VALUES (1, ?1) ON CONFLICT (destination_highwatermark_id)
-          DO UPDATE SET value = excluded.value",
-      )
-      .bind(value.to_string())
-      .execute(&mut **transaction)
-      .await?;
-   }
-   Ok(previous.max(verified))
+      .transpose()
+}
+
+pub(super) async fn save_destination_checkpoint(
+   transaction: &mut SqliteTransaction<'_>,
+   checkpoint: SteamDestinationCheckpoint,
+) -> Result<(), OutboxError> {
+   sqlx::query(
+      "INSERT INTO steam_destination_highwatermark
+         (destination_highwatermark_id, value, requires_reconciliation)
+       VALUES (1, ?1, ?2) ON CONFLICT (destination_highwatermark_id)
+       DO UPDATE SET value = excluded.value,
+                     requires_reconciliation = excluded.requires_reconciliation",
+   )
+   .bind(checkpoint.acknowledged.to_string())
+   .bind(checkpoint.requires_reconciliation)
+   .execute(&mut **transaction)
+   .await?;
+   Ok(())
 }
 
 pub(super) async fn replace_sales_date(

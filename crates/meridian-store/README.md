@@ -27,8 +27,10 @@ Platform adapters start write transactions through `ProducerContext::begin_write
 and atomic source-data, checkpoint, and outbox updates belong in this crate.
 
 For the installation's Steam partner, `steam_destination_highwatermark` retains the highest
-verified destination acknowledgement independently of local collection. An acknowledgement
-can advance even when the poll has no dates to replace. Only successful financial batches in
+verified destination acknowledgement independently of local collection. A lower or explicitly
+absent checkpoint sets `requires_reconciliation` without lowering the stored value or modifying
+pending messages. Commit this flag before reporting the failure. Only a verified acknowledgement
+at or above the saved value clears it. Only successful financial batches in
 `steam_partner_highwatermark` establish local progress. Store both watermarks as decimal text
 and compare their unsigned 64-bit values numerically.
 
