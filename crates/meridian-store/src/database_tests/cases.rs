@@ -1,4 +1,5 @@
 use std::{
+   collections::HashSet,
    fs,
    time::Duration,
 };
@@ -19,6 +20,7 @@ use crate::{
    OutboxError,
    Platform,
    SqliteSteamIngest,
+   SteamIngest as _,
    StudioId,
 };
 
@@ -105,7 +107,7 @@ async fn rollback_after_a_constraint_failure_leaves_no_partial_rows() {
    timeout(Duration::from_secs(5), async {
       let mut transaction = outbox.begin_write().await.unwrap();
       let batches = BatchProcessHandler;
-      let batch_id = batches
+      let batch = batches
          .open_batch_process(
             &mut transaction,
             Platform::Steam,
@@ -117,12 +119,24 @@ async fn rollback_after_a_constraint_failure_leaves_no_partial_rows() {
          .execute(&mut *transaction)
          .await
          .unwrap();
+      sqlx::query("INSERT INTO mer_application (steam_app_id, steam_app_name) VALUES (42, 'Test')")
+         .execute(&mut *transaction)
+         .await
+         .unwrap();
       SqliteSteamIngest
-         .enqueue_message(&mut transaction, batch_id)
+         .insert_watermark(&mut transaction, batch.id, 0, 1)
+         .await
+         .unwrap();
+      SqliteSteamIngest
+         .enqueue_messages(
+            &mut transaction,
+            batch,
+            &HashSet::from([String::from("Test")]),
+         )
          .await
          .unwrap();
       batches
-         .close_batch_process(&mut transaction, batch_id, BatchOutcome::Successful)
+         .close_batch_process(&mut transaction, batch.id, BatchOutcome::Successful)
          .await
          .unwrap();
       sqlx::query("INSERT INTO test_child (id, parent_id) VALUES (1, 99)")
@@ -153,6 +167,77 @@ async fn opening_an_unavailable_database_returns_a_storage_error() {
    let database = TestDatabase::new();
    let result = Outbox::open(database.directory.join("missing/meridian.db")).await;
    assert!(matches!(result, Err(OutboxError::Sqlx(_))));
+}
+
+#[tokio::test]
+async fn batch_uuids_survive_close_and_reopen() {
+   let database = TestDatabase::new();
+   let outbox = database.open().await;
+   let mut transaction = outbox.begin_write().await.unwrap();
+   let mut batches = Vec::new();
+   for process_type in [
+      BatchProcessType::FinancialIngestion,
+      BatchProcessType::WishlistIngestion,
+      BatchProcessType::Dispatch,
+   ] {
+      let batch = BatchProcessHandler
+         .open_batch_process(&mut transaction, Platform::Steam, process_type)
+         .await
+         .unwrap();
+      assert_eq!(batch.uuid.get_version(), Some(uuid::Version::Random));
+      batches.push(batch);
+   }
+   transaction.commit().await.unwrap();
+   for batch in &batches {
+      close_batch(&outbox, batch.id).await.unwrap();
+   }
+   outbox.pool.close().await;
+
+   let reopened = Outbox::open(&database.path).await.unwrap();
+   for batch in batches {
+      let bytes: Vec<u8> = sqlx::query_scalar(
+         "SELECT batch_process_uuid FROM mer_batch_process
+          WHERE batch_process_id = ?1 AND process_end IS NOT NULL",
+      )
+      .bind(batch.id)
+      .fetch_one(&reopened.pool)
+      .await
+      .unwrap();
+      assert_eq!(Uuid::from_slice(&bytes).unwrap(), batch.uuid);
+   }
+   reopened.pool.close().await;
+}
+
+#[tokio::test]
+async fn batch_uuids_must_be_unique_16_byte_blobs() {
+   let database = TestDatabase::new();
+   let outbox = database.open().await;
+   let first = open_batch(&outbox, BatchProcessType::FinancialIngestion).await;
+   let second = open_batch(&outbox, BatchProcessType::FinancialIngestion).await;
+   let duplicate = sqlx::query(
+      "UPDATE mer_batch_process SET batch_process_uuid =
+         (SELECT batch_process_uuid FROM mer_batch_process WHERE batch_process_id = ?1)
+       WHERE batch_process_id = ?2",
+   )
+   .bind(first)
+   .bind(second)
+   .execute(&outbox.pool)
+   .await
+   .unwrap_err();
+   assert!(duplicate.as_database_error().unwrap().is_unique_violation());
+   for statement in [
+      "UPDATE mer_batch_process SET batch_process_uuid = NULL WHERE batch_process_id = ?1",
+      "UPDATE mer_batch_process SET batch_process_uuid = zeroblob(15) WHERE batch_process_id = ?1",
+      "UPDATE mer_batch_process SET batch_process_uuid = '0123456789abcdef' WHERE \
+       batch_process_id = ?1",
+   ] {
+      sqlx::query(statement)
+         .bind(first)
+         .execute(&outbox.pool)
+         .await
+         .unwrap_err();
+   }
+   outbox.pool.close().await;
 }
 
 #[tokio::test]
@@ -345,14 +430,39 @@ async fn failed_close_leaves_the_batch_open() {
    outbox.pool.close().await;
 }
 
+#[tokio::test]
+async fn collected_dates_require_a_batch_calendar_day_and_nonnegative_count() {
+   let database = TestDatabase::new();
+   let outbox = database.open().await;
+   let batch = open_batch(&outbox, BatchProcessType::FinancialIngestion).await;
+   for (id, date, count) in [
+      (-1, "2025-05-01", 1_i64),
+      (batch, "2025-05-01", -1),
+      (batch, "2025-02-29", 0),
+      (batch, "2025/05/01", 0),
+   ] {
+      sqlx::query(
+         "INSERT INTO steam_collected_date (batch_process_id, date, record_count)
+          VALUES (?1, ?2, ?3)",
+      )
+      .bind(id)
+      .bind(date)
+      .bind(count)
+      .execute(&outbox.pool)
+      .await
+      .unwrap_err();
+   }
+   outbox.pool.close().await;
+}
+
 async fn open_batch(outbox: &Outbox, process_type: BatchProcessType) -> i64 {
    let mut transaction = outbox.begin_write().await.unwrap();
-   let id = BatchProcessHandler
+   let batch = BatchProcessHandler
       .open_batch_process(&mut transaction, Platform::Steam, process_type)
       .await
       .unwrap();
    transaction.commit().await.unwrap();
-   id
+   batch.id
 }
 
 async fn close_batch(outbox: &Outbox, batch_id: i64) -> Result<(), BatchProcessError> {

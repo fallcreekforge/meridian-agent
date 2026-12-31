@@ -1,6 +1,9 @@
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 
 use crate::{
+   BatchProcessIdentity,
    MessageId,
    OutboxError,
    SqliteTransaction,
@@ -11,11 +14,12 @@ pub(super) mod steam;
 /// Outbound work shared by platform ingestion implementations.
 #[async_trait]
 pub trait Ingest: Send + Sync {
-   /// Queue the batch's message and return its stable delivery ID.
+   /// Queue the batch's messages and return their delivery IDs in sequence.
    /// The caller commits or rolls back with the related ingestion writes.
-   async fn enqueue_message(
+   async fn enqueue_messages(
       &self,
       transaction: &mut SqliteTransaction<'_>,
-      source_batch_process_id: i64,
-   ) -> Result<MessageId, OutboxError>;
+      batch: BatchProcessIdentity,
+      application_names: &HashSet<String>,
+   ) -> Result<Vec<MessageId>, OutboxError>;
 }

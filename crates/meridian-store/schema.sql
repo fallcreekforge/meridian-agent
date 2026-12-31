@@ -19,7 +19,7 @@ CREATE TABLE IF NOT EXISTS mer_error (
     stack_trace TEXT
 );
 
--- Single Table Inheritance table for configured applications.
+-- Single table inheritance for applications observed across platforms.
 -- Will be expanded with more columns for each platform.
 CREATE TABLE IF NOT EXISTS mer_application (
     application_id          INTEGER PRIMARY KEY,
@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS mer_application (
 
 CREATE TABLE IF NOT EXISTS mer_batch_process (
     batch_process_id        INTEGER PRIMARY KEY,
+    batch_process_uuid      BLOB NOT NULL UNIQUE CHECK (
+        typeof(batch_process_uuid) = 'blob' AND length(batch_process_uuid) = 16
+    ),
     process_start           TEXT NOT NULL,
     process_end             TEXT,
     batch_process_type_id   INTEGER NOT NULL,
@@ -102,12 +105,44 @@ CREATE TABLE IF NOT EXISTS mer_delivery_state (
     name              TEXT NOT NULL
 );
 
+-- Acknowledged destination progress is independent of locally collected sales.
+CREATE TABLE IF NOT EXISTS steam_destination_highwatermark (
+    destination_highwatermark_id INTEGER PRIMARY KEY CHECK (
+        destination_highwatermark_id = 1
+    ),
+    value                        TEXT NOT NULL,
+    regression_batch_process_id  INTEGER,
+    requires_reconciliation      INTEGER GENERATED ALWAYS AS (
+        regression_batch_process_id IS NOT NULL
+    ) VIRTUAL,
+
+    FOREIGN KEY (regression_batch_process_id) REFERENCES mer_batch_process (
+        batch_process_id
+    )
+);
+
 CREATE TABLE IF NOT EXISTS steam_partner_highwatermark (
     partner_highwatermark_id INTEGER PRIMARY KEY,
+    previous_value           TEXT NOT NULL,
     value                    TEXT NOT NULL,
 
     batch_process_id         INTEGER NOT NULL UNIQUE,
 
+    FOREIGN KEY (batch_process_id) REFERENCES mer_batch_process (
+        batch_process_id
+    )
+);
+
+-- A completed collection can have no sales. Keep its count across replacements.
+CREATE TABLE IF NOT EXISTS steam_collected_date (
+    collected_date_id INTEGER PRIMARY KEY,
+    batch_process_id  INTEGER NOT NULL,
+    "date"            TEXT NOT NULL CHECK (date("date", '+0 days') IS "date"),
+    record_count      INTEGER NOT NULL CHECK (
+        typeof(record_count) = 'integer' AND record_count >= 0
+    ),
+
+    UNIQUE (batch_process_id, "date"),
     FOREIGN KEY (batch_process_id) REFERENCES mer_batch_process (
         batch_process_id
     )
@@ -154,8 +189,7 @@ CREATE TABLE IF NOT EXISTS steam_detailed_sales_result (
     combined_discount_id          INTEGER,
     combined_discount_name        TEXT,
     total_discount_percentage     INTEGER,
-    -- Array of objects with discountid, discount_description, discount_group,
-    -- and discount_percentage. NULL denotes unavailable component metadata.
+    -- Each component retains its discountid even when metadata is missing.
     discounts_json                TEXT CHECK (
         discounts_json IS NULL
         OR (json_valid(discounts_json) AND json_type(discounts_json) = 'array')
@@ -180,3 +214,12 @@ CREATE TABLE IF NOT EXISTS steam_detailed_sales_result (
         batch_process_id
     )
 );
+
+CREATE INDEX IF NOT EXISTS steam_sales_by_date
+ON steam_detailed_sales_result ("date");
+
+CREATE INDEX IF NOT EXISTS steam_sales_by_application_date
+ON steam_detailed_sales_result (application_id, "date");
+
+CREATE INDEX IF NOT EXISTS steam_sales_by_batch_date
+ON steam_detailed_sales_result (batch_process_id, "date");

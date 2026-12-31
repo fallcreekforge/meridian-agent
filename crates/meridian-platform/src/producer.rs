@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use async_trait::async_trait;
 use meridian_credential_store::CredentialStore;
 use meridian_store::{
@@ -26,15 +28,22 @@ pub enum ProducerError {
 
 /// Resources the engine supplies for one producer poll.
 pub struct ProducerContext<'a> {
-   pub credential_store: &'a dyn CredentialStore,
-   outbox:               &'a Outbox,
+   pub credential_store:  &'a dyn CredentialStore,
+   /// Exact application names configured for this producer's platform.
+   pub application_names: &'a HashSet<String>,
+   outbox:                &'a Outbox,
 }
 
 impl<'a> ProducerContext<'a> {
-   /// Supplies credentials and access to the shared outbox for a poll.
-   pub fn new(credential_store: &'a dyn CredentialStore, outbox: &'a Outbox) -> Self {
+   /// Supplies the configured names, credentials and outbox access for a poll.
+   pub fn new(
+      credential_store: &'a dyn CredentialStore,
+      outbox: &'a Outbox,
+      application_names: &'a HashSet<String>,
+   ) -> Self {
       Self {
          credential_store,
+         application_names,
          outbox,
       }
    }

@@ -40,6 +40,7 @@ pub use batches::{
    BatchOutcome,
    BatchProcessError,
    BatchProcessHandler,
+   BatchProcessIdentity,
    BatchProcessType,
 };
 pub use dispatch::Dispatch;
@@ -47,18 +48,29 @@ pub use ingest::{
    Ingest,
    steam::{
       SqliteSteamIngest,
+      SteamDestinationCheckpoint,
+      SteamDiscount,
       SteamIngest,
+      SteamSale,
+      SteamSalesDate,
    },
 };
 pub use registration::AgentRegistration;
 pub use types::{
    AgentId,
+   ApplicationFinancialsV1,
+   DailyFinancialsV1,
+   DiscountV1,
+   FinancialOperationV1,
+   FinancialRecordV1,
    GameV1,
    MessageId,
+   PayloadV1,
    Platform,
    PlatformGame,
    PlatformGameId,
    ProtocolVersion,
+   SteamFinancialsV1,
    StudioId,
    SyncEnvelopeV1,
 };
@@ -189,12 +201,20 @@ pub enum OutboxError {
    RegistrationConflict,
    #[error("Register this database to a studio and agent before queueing messages.")]
    AgentNotRegistered,
-   #[error("Application {0} is missing the platform game ID or name required for sync.")]
-   MissingGameMetadata(i64),
+   #[error("Each configured game must resolve to exactly one Steam application.")]
+   UnresolvedSteamApplication,
+   #[error("The Steam sales rows do not match the collected dates.")]
+   IncompleteSteamCollection,
+   #[error("The batch cannot be represented within the sync envelope limits.")]
+   EnvelopeTooLarge,
    #[error("The database contains an invalid registered agent ID.")]
    InvalidRegisteredAgentId(#[source] uuid::Error),
    #[error("The stored Steam partner watermark is invalid.")]
    InvalidSteamWatermark,
+   #[error("Steam sales data cannot be stored for this application or date.")]
+   InvalidSteamSale,
+   #[error("Could not encode Steam discount components.")]
+   SteamDiscountEncoding(#[source] serde_json::Error),
    #[error("Could not encode the sync envelope.")]
    EnvelopeEncoding(#[from] serde_json::Error),
    #[error(transparent)]

@@ -1,5 +1,6 @@
 use sqlx::SqliteConnection;
 use thiserror::Error;
+use uuid::Uuid;
 
 use crate::{
    Platform,
@@ -14,6 +15,15 @@ pub enum BatchProcessError {
    UnknownProcessType,
    #[error("Batch process {0} is missing or has no open run.")]
    BatchNotOpen(i64),
+}
+
+/// Identifies a batch execution independently of its individual messages.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BatchProcessIdentity {
+   /// Local SQLite key for joins and foreign keys.
+   pub id:   i64,
+   /// Stable correlation ID for this execution.
+   pub uuid: Uuid,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -38,7 +48,7 @@ pub enum BatchOutcome<'a> {
 pub struct BatchProcessHandler;
 
 impl BatchProcessHandler {
-   /// Records the start of a batch for a platform and returns its database ID.
+   /// Records the batch start and returns its local ID and generated UUID.
    /// The process type must exist in the lookup table. The caller commits or
    /// rolls back the transaction.
    pub async fn open_batch_process(
@@ -46,7 +56,7 @@ impl BatchProcessHandler {
       transaction: &mut SqliteTransaction<'_>,
       platform: Platform,
       process_type: BatchProcessType,
-   ) -> Result<i64, BatchProcessError> {
+   ) -> Result<BatchProcessIdentity, BatchProcessError> {
       let process_type = match process_type {
          BatchProcessType::FinancialIngestion => "financial_ingestion",
          BatchProcessType::WishlistIngestion => "wishlist_ingestion",
@@ -61,19 +71,23 @@ impl BatchProcessHandler {
             .fetch_one(&mut **transaction)
             .await?;
       let status_id = batch_status(transaction, "open").await?;
-      sqlx::query_scalar(
+      let uuid = Uuid::new_v4();
+      let id = sqlx::query_scalar(
          "INSERT INTO mer_batch_process
-             (process_start, batch_process_type_id, batch_process_status_id, platform_id)
-          SELECT CURRENT_TIMESTAMP, batch_process_type_id, ?2, ?3
+             (process_start, batch_process_type_id, batch_process_status_id,
+              platform_id, batch_process_uuid)
+          SELECT CURRENT_TIMESTAMP, batch_process_type_id, ?2, ?3, ?4
           FROM mer_batch_process_type WHERE name = ?1
           RETURNING batch_process_id",
       )
       .bind(process_type)
       .bind(status_id)
       .bind(platform_id)
+      .bind(uuid.as_bytes().as_slice())
       .fetch_optional(&mut **transaction)
       .await?
-      .ok_or(BatchProcessError::UnknownProcessType)
+      .ok_or(BatchProcessError::UnknownProcessType)?;
+      Ok(BatchProcessIdentity { id, uuid })
    }
 
    /// Ends an open batch and links any failure in the caller's transaction.

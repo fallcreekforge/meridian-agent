@@ -1,21 +1,22 @@
+use std::collections::HashSet;
+
 use async_trait::async_trait;
-use uuid::Uuid;
 
 use super::{
+   SteamDestinationCheckpoint,
    SteamIngest,
+   SteamSalesDate,
+   envelopes::EnvelopeBatch,
    queries,
 };
 use crate::{
    AgentRegistration,
-   GameV1,
+   BatchProcessIdentity,
    Ingest,
    MessageId,
    Outbox,
    OutboxError,
-   Platform,
-   PlatformGameId,
    SqliteTransaction,
-   SyncEnvelopeV1,
 };
 
 /// SQLite ingestion handle for data collected from Steam.
@@ -36,44 +37,71 @@ impl SteamIngest for SqliteSteamIngest {
          })
          .transpose()
    }
+
+   async fn destination_checkpoint(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+   ) -> Result<Option<SteamDestinationCheckpoint>, OutboxError> {
+      queries::destination_checkpoint(transaction).await
+   }
+
+   async fn save_destination_checkpoint(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+      checkpoint: SteamDestinationCheckpoint,
+   ) -> Result<(), OutboxError> {
+      queries::save_destination_checkpoint(transaction, checkpoint).await
+   }
+
+   async fn insert_watermark(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+      batch_process_id: i64,
+      previous: u64,
+      next: u64,
+   ) -> Result<(), OutboxError> {
+      queries::insert_watermark(transaction, batch_process_id, previous, next).await
+   }
+
+   async fn replace_sales_date(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+      batch_process_id: i64,
+      sales: &SteamSalesDate,
+   ) -> Result<(), OutboxError> {
+      queries::replace_sales_date(transaction, batch_process_id, sales).await
+   }
 }
 
 #[async_trait]
 impl Ingest for SqliteSteamIngest {
-   /// Queues a pending sync envelope for the Steam games in the batch's sales
-   /// rows.
-   async fn enqueue_message(
+   async fn enqueue_messages(
       &self,
       transaction: &mut SqliteTransaction<'_>,
-      source_batch_process_id: i64,
-   ) -> Result<MessageId, OutboxError> {
-      let applications = queries::games_for_batch(transaction, source_batch_process_id).await?;
-      let games = applications
-         .into_iter()
-         .map(|(application_id, app_id, name)| {
-            let (Some(app_id), Some(name)) = (app_id, name) else {
-               return Err(OutboxError::MissingGameMetadata(application_id));
-            };
-            Ok(GameV1 {
-               platform: Platform::Steam,
-               platform_game_id: PlatformGameId::new(app_id.to_string()),
-               name,
-            })
-         })
-         .collect::<Result<_, _>>()?;
+      batch: BatchProcessIdentity,
+      application_names: &HashSet<String>,
+   ) -> Result<Vec<MessageId>, OutboxError> {
       let registration = AgentRegistration::load(&mut **transaction)
          .await?
          .ok_or(OutboxError::AgentNotRegistered)?;
-      let message_id = MessageId::from(Uuid::new_v4());
-      let envelope = SyncEnvelopeV1::new(
-         registration.studio_id,
-         registration.agent_id,
-         message_id,
-         games,
-      );
-      let payload = serde_json::to_string(&envelope)?;
+      let (previous, next) = queries::batch_range(transaction, batch).await?;
+      let games = queries::configured_games(transaction, application_names).await?;
+      let dates = queries::collected_dates(transaction, batch.id).await?;
+      let mut envelopes = EnvelopeBatch::new(registration, batch.uuid, previous, next)?;
+      for (local_id, game) in games {
+         let mut sales = queries::sales_by_date(transaction, batch.id, local_id).await?;
+         for date in &dates {
+            let records = sales.remove(date).unwrap_or_default();
+            envelopes.push(&game, date, records)?;
+         }
+      }
 
-      Outbox::insert_pending_message(transaction, source_batch_process_id, &payload).await?;
-      Ok(message_id)
+      let mut ids = Vec::new();
+      for envelope in envelopes.finish()? {
+         let (id, payload) = envelope?;
+         Outbox::insert_pending_message(transaction, batch.id, &payload).await?;
+         ids.push(id);
+      }
+      Ok(ids)
    }
 }

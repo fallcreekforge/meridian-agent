@@ -58,16 +58,19 @@ status report ───────────► stdout
 The non-secret configuration lists games by name with explicit platforms per game.
 The CLI's `status` command validates configuration and credential loading and reports the
 resolved database path without opening the database, constructing a runtime, or contacting platforms.
-`agent` loads the configured file credential store and passes it to `SyncEngine::open` with the
-resolved database path and factories for the producers and sender. The engine opens the outbox through
+`agent` groups configured game names by platform in a `HashMap<Platform, HashSet<String>>`.
+It passes the map, file credential store, resolved database path, and producer and sender
+factories to `SyncEngine::open`. The engine opens the outbox through
 `Outbox::open_or_create`, which creates the file if needed and checks its permissions on Unix.
 After the outbox opens, the engine invokes the producer factory followed by the sender factory.
 Ctrl+C requests shutdown, as does SIGTERM on Unix. Name-to-ID resolution and collection
 filtering remain planned.
 
-The CLI collects the platforms from all configured games into a `HashSet<Platform>`.
+`SyncEngine` passes the map's keys to the producer factory as a `HashSet<Platform>`.
 `meridian-platform::create_sources` constructs one producer per platform or rejects the
 entire selection if any platform is unavailable. An empty set produces an empty list.
+The engine pairs producers with their names by platform and rejects missing, duplicate,
+or unexpected platforms before creating the sender.
 Steam is the only platform variant and returns `ProducerError::CollectionUnavailable(Platform::Steam)`.
 
 `SyncEngine` supervises a recurring task for each producer and one sender task. Producer tasks
@@ -77,39 +80,72 @@ signal stops recurring work and gives in-flight calls up to five seconds to fini
 unexpected worker exit limits the remaining wait to one second. The engine cancels workers
 that are still running at the deadline.
 
-`ProducerContext` carries credentials and lets the producer check out a connection for ad-hoc
+`ProducerContext` borrows the worker's set of exact application names for each poll.
+It carries credentials and lets the producer check out a connection for ad-hoc
 SQL or begin a write transaction from the engine's outbox. The engine passes the context at
 the start of each poll. The context encapsulates the outbox reference. `SteamSource` owns an
 injected `SteamClient`, `SteamDestination`, `Box<dyn SteamIngest>`, and `BatchProcessHandler`.
-`SteamIngest` extends `Ingest` with Steam partner checkpoint reads. `SqliteSteamIngest`
-implements both traits. Batch operations, ad-hoc SQL, and `Ingest::enqueue_message` can share the caller's
-transaction. Closing requires an open status and a missing end time.
+`SteamIngest` extends `Ingest` with partner checkpoints, destination acknowledgements and
+sales date replacement. `SqliteSteamIngest` implements both traits. Batch operations, ad-hoc
+SQL and `Ingest::enqueue_messages` can share the caller's transaction. Opening a batch
+returns a `BatchProcessIdentity` with the local integer primary key and a UUIDv4 stored
+as 16 bytes in the same row. Local foreign keys use the integer.
+Each outbox message has its own delivery ID. Closing requires an open status and a missing end time.
 
-`SteamSource::poll` opens and commits a financial batch, calls `financial_ingestion`, and
-closes the batch in a separate transaction. The financial workflow returns changed dates,
-no change, or a Steam error without touching the batch lifecycle.
-`SteamWebApiClient` implements `GetChangedDatesForPartner`. The Steam-specific destination
+`SteamSource::poll` delegates to `financial_ingestion`, which opens and commits its own
+financial batch before collection and closes it in a separate transaction.
+`SteamWebApiClient` implements `GetChangedDatesForPartner` and `GetDetailedSales`. The Steam-specific destination
 contract supplies the acknowledged watermark. The adapter releases its local connection before
-either network request. A failed batch links a sanitized error code and message in the same
-transaction as the end time. Discovery never writes a checkpoint.
+making network requests. A failed batch links a sanitized error code and message in the same
+transaction as the end time.
 
-The destination has a test implementation only. Detailed sales, finalization and dispatch
-database operations remain planned. When the watermark advances, `poll` records a failed
-batch and returns `CollectionUnavailable` so the next attempt uses the same checkpoint.
+The source persists the highest verified destination acknowledgement separately from the
+local ingestion checkpoint. A destination response below that acknowledgement or confirming
+its absence records the batch ID of the latest regression. The source blocks discovery,
+offline retries and in-flight writes until a poll that observed that regression at batch
+opening confirms at least the saved acknowledgement. A delayed reply cannot clear a
+regression recorded after its batch opened.
+Otherwise, discovery uses the greater of the stored values, even during a destination outage.
+The source rechecks both local progress and the discovery start under the finalization write lock.
+
+When the watermark advances, `collect_changed_dates` uses `buffer_unordered` to run up to
+four date collectors per financial batch. Each completion frees a slot for another date.
+The first error drops the remaining futures. No collection tasks outlive the poll.
+
+`collect_detailed_sales` starts each date at zero, follows the returned cursor sequentially,
+and includes the page that repeats the requested cursor. It accumulates rows and nine lookup
+maps per date in memory. A decreasing cursor, a row from another date, a repeated aggregate
+key or conflicting values for one lookup key fail the batch. Once pagination completes,
+`DetailedSales::flatten` combines the rows and lookup values into a `SteamSalesDate`.
+Missing application attribution fails the batch. The adapter retains all dates in memory
+until collection completes.
+
+After discovery advances, `finalize_financial_data` rejects a stale collection before replacing
+any dates, even if the collection ends at a higher watermark. It writes partner sales dates in calendar
+order and stores the requested and returned watermarks. It queues the selected applications'
+financial operations and closes the batch successfully in that same transaction. A failure
+rolls back these writes before the source records the failed batch. A verified empty date
+produces explicit clears. An advancing checkpoint with an explicit empty date list produces
+one envelope with no operations. An unchanged checkpoint queues nothing.
+
+The destination has a test implementation only. Runtime enrollment, Steam source construction
+and dispatch remain unavailable. Collection and envelope planning retain batch data in memory.
 
 ```text
-agent ──► load FileCredentialStore and select worker factories
-   └──► SyncEngine::open (database path, credential store, producer factory, sender factory)
+agent ──► load FileCredentialStore and group game names by platform
+   └──► SyncEngine::open (database path, credential store, names by platform, worker factories)
           ├──► Outbox::open_or_create (prepare file and initialize or verify schema)
-          ├──► CLI producer factory → unique platforms across games → create_sources
+          ├──► create_sources (unique platforms from the name map)
           │      ├──► empty producer list (empty selection)
           │      └──► reject selection (Steam unavailable)
+          ├──► pair each producer with its platform's application names
           └──► sender factory (meridian_cloud::create_sender) after successful source creation
 
 SyncEngine
   ├──► shutdown signal ──► stop recurring work ──► cancel workers still running at deadline
-  ├──► one task per producer
+  ├──► one task per producer, owning its configured names
   │      └──► Producer::poll(ProducerContext)
+  │                  ├──► ProducerContext::application_names → borrowed set for this platform
   │                  ├──► ProducerContext::connection → Outbox::connection
   │                  ├──► ProducerContext::begin_write → Outbox::begin_write
   │                  └──► notify sender on completion
@@ -118,15 +154,30 @@ SyncEngine
                      └──► SenderContext::begin_write → Outbox::begin_write
 
 SteamSource::poll (injected source)
-  ├──► BatchProcessHandler → open financial batch and commit
-  ├──► financial_ingestion
-  │      ├──► dyn SteamIngest → committed_watermark (SqliteSteamIngest or test substitute)
-  │      ├──► SteamDestination → acknowledged watermark or offline fallback
-  │      └──► SteamClient → GetChangedDatesForPartner
-  └──► BatchProcessHandler → close financial batch and commit
-          ├──► unchanged, no dates → close successful_no_change
-          ├──► advanced → failed with CollectionUnavailable
-          └──► ingestion error → failed with linked error
+  └──► financial_ingestion
+         ├──► BatchProcessHandler → open financial batch → snapshot destination state → commit
+         ├──► SteamDestination → request verified progress
+         ├──► discovery_checkpoint → short write transaction
+         │      ├──► dyn SteamIngest → recheck acknowledgement and regression batch ID
+         │      └──► commit acknowledgement and reconciliation state
+         ├──► reconciliation required → fail before Steam requests
+         ├──► collect_financial_data
+         │      ├──► SteamClient → GetChangedDatesForPartner
+         │      └──► advanced → collect_changed_dates → up to 4 concurrent dates
+         │             └──► collect_detailed_sales → SteamClient → GetDetailedSales
+         │                    └──► check aggregate keys and merge lookups until max_id = highwatermark_id
+         │                           └──► flatten → SteamSalesDate
+         ├──► finalize_financial_data → one transaction
+         │      ├──► unchanged, no dates → close successful_no_change → commit
+         │      └──► advanced
+         │             ├──► recheck reconciliation state and progress under the write lock
+         │             ├──► replace_sales_date → record count and replace partner sales for each date
+         │             ├──► insert_watermark → discovery range
+         │             ├──► enqueue_messages → resolve names and verify partner counts
+         │             │      └──► group by AppID and date → sequence envelopes → pending outbox rows
+         │             └──► BatchProcessHandler → close successful → commit
+         └──► collection or finalization error → roll back pending writes
+                └──► close failed with linked error → commit
 ```
 
 `MeridianSender` is the customer-side `Sender` adapter for Meridian Cloud. It owns an injected
@@ -136,11 +187,11 @@ the engine's outbox. The context encapsulates the outbox reference. `Dispatch` i
 of the pool. `MeridianSender::flush` returns a dispatch-unavailable error.
 The Cloud sender factory supplies a placeholder implementation of the client marker.
 The local store binds a database to one studio and agent through `Outbox::register_agent`.
-`SqliteSteamIngest::enqueue_message` queries the Steam games represented in the batch's sales rows
-and projects their IDs and names into the V1 envelope. It includes the registered studio and
-agent IDs and a new message UUID, then inserts the pending outbox row in the caller's
-transaction. Cloud enrollment and runtime ingestion calls to enqueue remain planned.
-The V1 envelope carries game metadata. The financial payload contract remains open.
+`SqliteSteamIngest::enqueue_messages` requires a registered agent and resolves each exact
+configured name to one local Steam AppID. The V1 payload carries financial replacements,
+replacement fragments and explicit clears scoped to each application and date.
+See the [store contract](crates/meridian-store/README.md#steam-financial-envelopes)
+for the size limit, sequencing and delivery rules.
 
 ```text
 SenderContext ──► MeridianSender::flush
@@ -178,7 +229,7 @@ embedded seeds.sql ─────────► insert missing lookup rows
                                ├──► Outbox::connection → pooled SQLite connection
                                └──► Outbox::begin_write → caller-owned transaction
                                                            used by batch operations, ad-hoc SQL,
-                                                           and Ingest::enqueue_message
+                                                           and Ingest::enqueue_messages
 ```
 
 Before the first supported database release, the PR check loads the declarative schema into an
@@ -247,8 +298,7 @@ or record retries. `Dispatch` and related batch operations borrow the caller's t
 The sender releases the database connection before making the cloud request.
 Within the workspace, `meridian-store::types` declares the shared identifiers, supported-platform
 values, and versioned envelope types, and the crate root re-exports them for platform and local
-crates. The shared re-exported surface is `StudioId`, `AgentId`, `MessageId`,
-`PlatformGameId`, `Platform`, `PlatformGame`, `ProtocolVersion`, `GameV1`, and `SyncEnvelopeV1`.
+crates. The [shared types inventory](MERIDIAN_TYPES.md) lists the re-exported contracts.
 Shared contracts are distinct from persistence-specific types.
 
 Types are shared by meaning rather than by field similarity:
@@ -274,8 +324,8 @@ An independently versioned public `meridian-types` package sits outside both `me
 and `meridian-cloud`. Both products consume it directly; database rows, query projections, and
 other persistence-specific types belong in `meridian-store`.
 
-The intended Steam financial ingestion transaction replaces every recalculated date,
-advances its durable watermark, and records the outbound protocol message in the outbox atomically.
+The Steam financial ingestion transaction replaces every recalculated date,
+advances its durable watermark, and records the entire outbound sequence in the outbox atomically.
 Outbox delivery can then retry independently without recollecting or losing acknowledged source
 state. The public protocol explicitly limits what may cross the trust boundary. Platform
 credentials have no representation in the store's outbox or in that protocol.

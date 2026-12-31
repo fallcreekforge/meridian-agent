@@ -7,6 +7,7 @@
 
 mod adapter;
 mod client;
+pub mod sales;
 
 pub use adapter::{
    DestinationWatermarkError,

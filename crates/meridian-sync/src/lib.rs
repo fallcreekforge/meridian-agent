@@ -1,6 +1,10 @@
 //! Reusable customer-side synchronization orchestration.
 
 use std::{
+   collections::{
+      HashMap,
+      HashSet,
+   },
    future::{
       Future,
       pending,
@@ -18,6 +22,7 @@ use meridian_credential_store::{
    CredentialStore,
 };
 use meridian_platform::{
+   Platform,
    Producer,
    ProducerContext,
    ProducerError,
@@ -50,7 +55,7 @@ const WORKER_FAILURE_GRACE: Duration = Duration::from_secs(1);
 pub struct SyncEngine {
    credential_store: Arc<dyn CredentialStore>,
    outbox:           Outbox,
-   producers:        Vec<Box<dyn Producer>>,
+   producers:        Vec<(Box<dyn Producer>, HashSet<String>)>,
    sender:           Box<dyn Sender>,
    poll_interval:    Duration,
    retry_delay:      Duration,
@@ -59,10 +64,12 @@ pub struct SyncEngine {
 #[bon::bon]
 impl SyncEngine {
    /// Opens the database, then constructs the producers and sender.
+   /// The factory must return one producer for each configured platform.
    pub async fn open(
       database_path: &Path,
       credential_store: Arc<dyn CredentialStore>,
-      create_producers: impl FnOnce() -> Result<Vec<Box<dyn Producer>>, ProducerError>,
+      mut application_names: HashMap<Platform, HashSet<String>>,
+      create_producers: impl FnOnce(HashSet<Platform>) -> Result<Vec<Box<dyn Producer>>, ProducerError>,
       create_sender: impl FnOnce() -> Box<dyn Sender>,
    ) -> Result<Self, SyncEngineStartupError> {
       let outbox = Outbox::open_or_create(database_path)
@@ -73,21 +80,31 @@ impl SyncEngine {
                source,
             }
          })?;
+      let sources = create_producers(application_names.keys().copied().collect())?;
+      let mut producers = Vec::with_capacity(sources.len());
+      for source in sources {
+         let names = application_names
+            .remove(&source.platform())
+            .ok_or(SyncEngineStartupError::PlatformMismatch)?;
+         producers.push((source, names));
+      }
+      if !application_names.is_empty() {
+         return Err(SyncEngineStartupError::PlatformMismatch);
+      }
       Ok(Self::builder()
          .credential_store(credential_store)
          .outbox(outbox)
-         .producers(create_producers()?)
+         .producers(producers)
          .sender(create_sender())
          .build())
    }
 
-   /// Creates an engine with a credential store, an outbox, producers, and a
-   /// sender.
+   /// Creates an engine with each producer paired with its configured names.
    #[builder(start_fn = builder)]
    pub fn new(
       credential_store: Arc<dyn CredentialStore>,
       outbox: Outbox,
-      producers: Vec<Box<dyn Producer>>,
+      producers: Vec<(Box<dyn Producer>, HashSet<String>)>,
       sender: Box<dyn Sender>,
       #[builder(default = Duration::from_secs(60))] poll_interval: Duration,
       #[builder(default = Duration::from_secs(5))] retry_delay: Duration,
@@ -132,9 +149,10 @@ impl SyncEngine {
          self.retry_delay,
          stopping.clone(),
       ));
-      for producer in self.producers {
+      for (producer, application_names) in self.producers {
          tasks.spawn(run_producer(
             producer,
+            application_names,
             Arc::clone(&resources),
             self.poll_interval,
             stopping.clone(),
@@ -175,8 +193,16 @@ struct EngineResources {
 }
 
 impl EngineResources {
-   async fn poll(&self, producer: &dyn Producer) -> Result<(), SyncEngineError> {
-      let context = ProducerContext::new(self.credential_store.as_ref(), &self.outbox);
+   async fn poll(
+      &self,
+      producer: &dyn Producer,
+      application_names: &HashSet<String>,
+   ) -> Result<(), SyncEngineError> {
+      let context = ProducerContext::new(
+         self.credential_store.as_ref(),
+         &self.outbox,
+         application_names,
+      );
       let result = producer.poll(context).await;
       self.outbox_notify.notify_one();
       result?;
@@ -186,12 +212,17 @@ impl EngineResources {
 
 async fn run_producer(
    producer: Box<dyn Producer>,
+   application_names: HashSet<String>,
    resources: Arc<EngineResources>,
    poll_interval: Duration,
    mut stopping: watch::Receiver<bool>,
 ) {
    while !*stopping.borrow() {
-      if resources.poll(producer.as_ref()).await.is_err() {
+      if resources
+         .poll(producer.as_ref(), &application_names)
+         .await
+         .is_err()
+      {
          tracing::warn!(platform = ?producer.platform(), "Producer poll failed");
       }
 
@@ -239,6 +270,8 @@ pub enum SyncEngineStartupError {
    },
    #[error("Could not create sources: {0}")]
    Sources(#[from] ProducerError),
+   #[error("The producer factory must return exactly one producer per configured platform.")]
+   PlatformMismatch,
 }
 
 #[derive(Debug, Error)]
@@ -259,7 +292,10 @@ pub enum SyncEngineError {
 mod tests {
    use std::{
       cell::Cell,
-      collections::HashSet,
+      collections::{
+         HashMap,
+         HashSet,
+      },
       env,
       fs,
       future::pending,
@@ -312,6 +348,7 @@ mod tests {
       SHUTDOWN_GRACE,
       SyncEngine,
       SyncEngineError,
+      SyncEngineStartupError,
       WORKER_FAILURE_GRACE,
    };
 
@@ -325,6 +362,7 @@ mod tests {
    }
 
    struct TestProducer {
+      expected_names:   HashSet<String>,
       needs_connection: bool,
       polls:            mpsc::UnboundedSender<bool>,
       release:          watch::Receiver<bool>,
@@ -338,11 +376,12 @@ mod tests {
       }
 
       async fn poll(&self, context: ProducerContext<'_>) -> Result<(), ProducerError> {
+         assert_eq!(context.application_names, &self.expected_names);
          if self.needs_connection {
             drop(context.connection().await?);
             let mut transaction = context.begin_write().await?;
             let batches = BatchProcessHandler;
-            let batch_id = batches
+            let batch = batches
                .open_batch_process(
                   &mut transaction,
                   Platform::Steam,
@@ -350,7 +389,7 @@ mod tests {
                )
                .await?;
             batches
-               .close_batch_process(&mut transaction, batch_id, BatchOutcome::Successful)
+               .close_batch_process(&mut transaction, batch.id, BatchOutcome::Successful)
                .await?;
             transaction.commit().await.unwrap();
          }
@@ -445,7 +484,9 @@ mod tests {
       let engine = SyncEngine::open(
          &path,
          Arc::new(TestCredentials(SecretString::from("SYNTHETIC"))),
-         || {
+         HashMap::new(),
+         |platforms| {
+            assert!(platforms.is_empty());
             assert!(fs::metadata(&path).unwrap().len() > 0);
             producers_created.set(true);
             Ok(Vec::new())
@@ -474,6 +515,66 @@ mod tests {
    }
 
    #[tokio::test]
+   async fn open_passes_platforms_to_the_factory_and_names_to_the_producer() {
+      let path = test_database_path();
+      let names = HashSet::from([String::from("First game"), String::from("Second game")]);
+      let (polls, mut polled) = mpsc::unbounded_channel();
+      let (flushes, _attempts) = mpsc::unbounded_channel();
+      let (_release, ready) = watch::channel(true);
+      let engine = SyncEngine::open(
+         &path,
+         Arc::new(TestCredentials(SecretString::from("SYNTHETIC"))),
+         HashMap::from([(Platform::Steam, names.clone())]),
+         |platforms| {
+            assert_eq!(platforms, HashSet::from([Platform::Steam]));
+            Ok(vec![Box::new(TestProducer {
+               expected_names: names,
+               needs_connection: false,
+               polls,
+               release: ready,
+               fails: false,
+            })])
+         },
+         || {
+            Box::new(TestSender {
+               flushes,
+               fail_once: AtomicBool::new(false),
+            })
+         },
+      )
+      .await
+      .unwrap();
+      timeout(
+         Duration::from_secs(5),
+         engine.run_until(async {
+            assert_eq!(polled.recv().await, Some(false));
+         }),
+      )
+      .await
+      .unwrap()
+      .unwrap();
+      let _ = fs::remove_file(path);
+   }
+
+   #[tokio::test]
+   async fn open_rejects_a_factory_that_skips_a_selected_platform() {
+      let path = test_database_path();
+      let result = SyncEngine::open(
+         &path,
+         Arc::new(TestCredentials(SecretString::from("SYNTHETIC"))),
+         HashMap::from([(Platform::Steam, HashSet::from([String::from("Game")]))]),
+         |_| Ok(Vec::new()),
+         || panic!("The sender must not start with missing producers"),
+      )
+      .await;
+      assert!(matches!(
+         result,
+         Err(SyncEngineStartupError::PlatformMismatch)
+      ));
+      let _ = fs::remove_file(path);
+   }
+
+   #[tokio::test]
    async fn worker_failure_cancels_a_stalled_sibling() {
       let (path, outbox) = test_outbox().await;
       let sender_started = Arc::new(Notify::new());
@@ -481,9 +582,12 @@ mod tests {
       let engine = SyncEngine::builder()
          .credential_store(Arc::new(TestCredentials(SecretString::from("SYNTHETIC"))))
          .outbox(outbox)
-         .producers(vec![Box::new(PanickingProducer {
-            sender_started: Arc::clone(&sender_started),
-         })])
+         .producers(vec![(
+            Box::new(PanickingProducer {
+               sender_started: Arc::clone(&sender_started),
+            }),
+            HashSet::new(),
+         )])
          .sender(Box::new(StalledSender {
             started: sender_started,
             dropped: Arc::clone(&sender_dropped),
@@ -537,19 +641,27 @@ mod tests {
       let (release_first, first_gate) = watch::channel(false);
       let (release_second, second_gate) = watch::channel(false);
       let (stop, shutdown) = oneshot::channel();
-      let producers: Vec<Box<dyn Producer>> = vec![
-         Box::new(TestProducer {
-            needs_connection: true,
-            polls:            polls.clone(),
-            release:          first_gate,
-            fails:            false,
-         }),
-         Box::new(TestProducer {
-            needs_connection: false,
-            polls,
-            release: second_gate,
-            fails: true,
-         }),
+      let producers: Vec<(Box<dyn Producer>, HashSet<String>)> = vec![
+         (
+            Box::new(TestProducer {
+               expected_names:   HashSet::from([String::from("First")]),
+               needs_connection: true,
+               polls:            polls.clone(),
+               release:          first_gate,
+               fails:            false,
+            }),
+            HashSet::from([String::from("First")]),
+         ),
+         (
+            Box::new(TestProducer {
+               expected_names: HashSet::from([String::from("Second")]),
+               needs_connection: false,
+               polls,
+               release: second_gate,
+               fails: true,
+            }),
+            HashSet::from([String::from("Second")]),
+         ),
       ];
       let engine = SyncEngine::builder()
          .credential_store(Arc::new(TestCredentials(SecretString::from("SYNTHETIC"))))

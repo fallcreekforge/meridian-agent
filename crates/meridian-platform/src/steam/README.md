@@ -408,11 +408,38 @@ created before January 2013.
 | In-game purchase | `line_item_type=MicroTxn` | `appid`, `game_item_id` |
 | Key activation | `line_item_type=Package`, `package_sale_type=Retail` | `packageid`, `key_request_id` |
 
+Use a signed 32-bit `game_item_id` paired with an unsigned 32-bit `appid` for item lookups.
+Preserve the sign in local storage and the outbound financial record.
+
 Optional dimensions include `combined_discount_id` and `view_grant_partnerid`.
 Money: `base_price`/`sale_price` are local-currency cents; `*_usd` values are decimal strings
 with four fractional digits. Preserve precision. Fields vary by category; absence is not zero.
 The upstream example quotes `max_id` despite its declared `int64` type. Treat 64-bit cursors
 losslessly. Revenue-share tier values: `0`, `1`, `2` correspond to no bonus, 5%, 10%.
+
+#### Detailed sales lookups
+
+Accumulate lookup entries across all pages of a single date. Identical entries share a key.
+Conflicting values for a key invalidate the date. Resolve references after the last page,
+since lookup entries can arrive separately from the sales rows that use them.
+
+The [SQLite schema](../../../meridian-store/schema.sql) reserves the following columns in
+`steam_detailed_sales_result` for lookup values.
+
+| Steam collection | Lookup key | Sales columns for metadata |
+| --- | --- | --- |
+| `package_info` | `packageid` | `package_name` |
+| `bundle_info` | `bundleid` | `bundle_name` |
+| `app_info` | `appid` and `primary_appid` independently | `app_name`, `primary_app_name` |
+| `partner_info` | `partnerid` and `view_grant_partnerid` independently | `partner_name`, `view_grant_partner_name` |
+| `game_item_info` | (`appid`, `game_item_id`) | `game_item_description`, `game_item_category` |
+| `country_info` | `country_code` | `country_name`, `region` |
+| `key_request_info` | `key_request_id` | `key_request_notes`, `game_code_id`, `game_code_description`, `territory_code_id`, `territory_code_description` |
+| `combined_discount_info` | `combined_discount_id` | `combined_discount_name`, `total_discount_percentage` |
+| `discount_info` | Each `discountid` in the combined discount's `discount_ids` | `discounts_json` |
+
+One sale can have multiple discount components. Keep each component's ID in the JSON array
+even if Steam omits its description, group, or percentage. This preserves one row per sale.
 
 ### Wishlists
 
@@ -525,16 +552,29 @@ http get $"https://partner.steam-api.com/IPartnerFinancialsService/GetAppWishlis
 Sales dates use Pacific Time; wishlist dates use GMT. Accepted date formats: `YYYY-MM-DD`,
 `YYYY/MM/DD`, `YYYYMMDD`. Pass changed-date strings unchanged into sales requests.
 
-Use the greater of the local committed watermark and the destination's acknowledged watermark.
-Start at zero when both are absent. If the destination is unavailable, continue only with an
-existing local checkpoint. An invalid checkpoint fails the batch.
+Start discovery at the greater of the locally committed watermark and the highest verified
+destination watermark. Remember destination acknowledgements across restarts, including polls
+with no changed dates. A fresh reply below the saved acknowledgement or confirming its
+absence blocks ingestion. Only a poll that observed the latest regression before requesting
+confirmation can resume ingestion at the saved value or higher.
+This block survives restarts and outages. Local progress can lead while deliveries are pending.
+During an outage, either stored watermark permits discovery if reconciliation is clear.
+Start at zero when the destination confirms it has no checkpoint and neither watermark
+is stored. An invalid checkpoint fails the batch.
 
-For each changed date, restart its sales cursor at zero;
-continue with `max_id` until it equals the requested cursor. Replace the entire date, including
-deleted rows. Wishlist refreshes cover open dates; closed dates need no repeated retrieval.
+For each changed date, restart its sales cursor at zero and follow `max_id` until it equals
+the requested cursor. Reject duplicate sales aggregates within a date using
+[Valve's identifying fields](https://partner.steamgames.com/doc/webapi/IPartnerFinancialsService#GetDetailedSales).
+Lookup metadata can arrive on a final page without sales. Before replacing any dates, check
+the local checkpoint and discovery starting point again under the write lock. Discard stale
+collections and let the next poll rediscover the changes.
 
-Meridian's intended persistence boundary commits replacements, the partner checkpoint, and
-outbox messages atomically. Page results must be complete before advancing that checkpoint.
+Replace the entire date, including deleted rows. Wishlist refreshes cover open dates.
+Closed dates need no repeated retrieval.
+
+Financial ingestion commits replacements, the partner checkpoint, the complete
+[envelope sequence](../../../meridian-store/README.md#steam-financial-envelopes) and successful
+batch closure atomically. Page results must be complete before advancing that checkpoint.
 HTTP failures and decode failures must not become successful empty results.
 Define typed requests, responses, and errors
 when adding methods to `SteamClient`; do not expose an arbitrary endpoint interface.

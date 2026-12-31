@@ -22,6 +22,7 @@ use serde::{
    Deserialize,
    Deserializer,
    de::{
+      DeserializeOwned,
       MapAccess,
       Visitor,
       value::MapAccessDeserializer,
@@ -29,10 +30,15 @@ use serde::{
 };
 use thiserror::Error;
 
-use super::adapter::SteamError;
+use super::{
+   adapter::SteamError,
+   sales::DetailedSalesPage,
+};
 
 const CHANGED_DATES: &str =
    "https://partner.steam-api.com/IPartnerFinancialsService/GetChangedDatesForPartner/v001/";
+const DETAILED_SALES: &str =
+   "https://partner.steam-api.com/IPartnerFinancialsService/GetDetailedSales/v001/";
 
 #[derive(Debug, Eq, PartialEq)]
 pub struct ChangedDates {
@@ -46,9 +52,9 @@ pub enum SteamClientError {
    Authentication,
    #[error("Steam financial reporting is unavailable.")]
    Unavailable,
-   #[error("Steam rejected the changed dates request.")]
+   #[error("Steam rejected the financial request.")]
    Rejected,
-   #[error("Steam returned an invalid changed dates response.")]
+   #[error("Steam returned an invalid financial response.")]
    InvalidResponse,
 }
 
@@ -59,6 +65,14 @@ pub trait SteamClient: Send + Sync {
       key: &SecretString,
       highwatermark: u64,
    ) -> Result<ChangedDates, SteamClientError>;
+
+   /// Fetch one page for the exact date supplied by Steam.
+   async fn get_detailed_sales(
+      &self,
+      key: &SecretString,
+      date: &str,
+      highwatermark_id: u64,
+   ) -> Result<DetailedSalesPage, SteamClientError>;
 }
 
 pub struct SteamWebApiClient {
@@ -85,6 +99,23 @@ fn changed_dates_request(
    url.query_pairs_mut()
       .append_pair("highwatermark", &highwatermark.to_string())
       .append_pair("include_view_grants", "false");
+   financial_request(key, url)
+}
+
+fn detailed_sales_request(
+   key: &SecretString,
+   date: &str,
+   highwatermark_id: u64,
+) -> Result<Request, SteamClientError> {
+   let mut url = Url::parse(DETAILED_SALES).map_err(|_| SteamClientError::Rejected)?;
+   url.query_pairs_mut()
+      .append_pair("date", date)
+      .append_pair("highwatermark_id", &highwatermark_id.to_string())
+      .append_pair("include_view_grants", "false");
+   financial_request(key, url)
+}
+
+fn financial_request(key: &SecretString, url: Url) -> Result<Request, SteamClientError> {
    let mut header =
       HeaderValue::from_str(key.expose_secret()).map_err(|_| SteamClientError::Authentication)?;
    header.set_sensitive(true);
@@ -108,11 +139,26 @@ impl SteamClient for SteamWebApiClient {
          .map_err(|_| SteamClientError::Unavailable)?;
       decode_changed_dates(response, highwatermark).await
    }
+
+   async fn get_detailed_sales(
+      &self,
+      key: &SecretString,
+      date: &str,
+      highwatermark_id: u64,
+   ) -> Result<DetailedSalesPage, SteamClientError> {
+      let request = detailed_sales_request(key, date, highwatermark_id)?;
+      let response = self
+         .http_client
+         .execute(request)
+         .await
+         .map_err(|_| SteamClientError::Unavailable)?;
+      decode_response(response).await
+   }
 }
 
 // Serde also accepts positional arrays for derived structs. Only pass maps
 // to the derived decoder so it still checks duplicate and missing fields.
-struct JsonObject<T>(T);
+pub(super) struct JsonObject<T>(pub(super) T);
 
 impl<'de, T> Deserialize<'de> for JsonObject<T>
 where
@@ -149,8 +195,8 @@ where
 }
 
 #[derive(Deserialize)]
-struct GetChangedDatesForPartnerResponse {
-   response: JsonObject<ChangedDatesPayload>,
+struct SteamResponse<T> {
+   response: JsonObject<T>,
 }
 
 #[derive(Deserialize)]
@@ -167,10 +213,10 @@ where
    Vec::deserialize(deserializer).map(Some)
 }
 
-async fn decode_changed_dates(
-   response: reqwest::Response,
-   requested: u64,
-) -> Result<ChangedDates, SteamClientError> {
+pub(super) async fn decode_response<T>(response: reqwest::Response) -> Result<T, SteamClientError>
+where
+   T: DeserializeOwned,
+{
    let status = response.status();
    if !status.is_success() {
       return Err(match status {
@@ -181,10 +227,18 @@ async fn decode_changed_dates(
       });
    }
    let JsonObject(body) = response
-      .json::<JsonObject<GetChangedDatesForPartnerResponse>>()
+      .json::<JsonObject<SteamResponse<T>>>()
       .await
       .map_err(|_| SteamClientError::InvalidResponse)?;
-   let JsonObject(changes) = body.response;
+   let JsonObject(payload) = body.response;
+   Ok(payload)
+}
+
+async fn decode_changed_dates(
+   response: reqwest::Response,
+   requested: u64,
+) -> Result<ChangedDates, SteamClientError> {
+   let changes: ChangedDatesPayload = decode_response(response).await?;
    let result_highwatermark = changes
       .result_highwatermark
       .parse()
@@ -214,6 +268,24 @@ mod tests {
          format!(
             "{CHANGED_DATES}?highwatermark={}&include_view_grants=false",
             u64::MAX
+         )
+      );
+      assert!(request.headers()["x-webapi-key"].is_sensitive());
+      assert_eq!(request.headers()["x-webapi-key"], "SYNTHETIC_KEY");
+      assert!(!format!("{request:?}").contains("SYNTHETIC_KEY"));
+
+      let request = detailed_sales_request(
+         &SecretString::from("SYNTHETIC_KEY"),
+         "2025/05/01",
+         29_481_179_373,
+      )
+      .unwrap();
+      assert_eq!(request.method(), reqwest::Method::GET);
+      assert_eq!(
+         request.url().as_str(),
+         format!(
+            "{DETAILED_SALES}?date=2025%2F05%2F01&highwatermark_id=29481179373&\
+             include_view_grants=false"
          )
       );
       assert!(request.headers()["x-webapi-key"].is_sensitive());
@@ -272,6 +344,7 @@ mod tests {
 #[cfg(test)]
 mod poll_tests {
    use std::{
+      collections::HashSet,
       env,
       fs,
       process,
@@ -314,6 +387,26 @@ mod poll_tests {
          assert_eq!(highwatermark, 42);
          decode_changed_dates(http::Response::new(self.0).into(), highwatermark).await
       }
+
+      async fn get_detailed_sales(
+         &self,
+         _key: &SecretString,
+         date: &str,
+         highwatermark_id: u64,
+      ) -> Result<DetailedSalesPage, SteamClientError> {
+         let body = match (date, highwatermark_id) {
+            ("2025/05/01", 0) => r#"{"response":{"results":[],"max_id":"7"}}"#,
+            ("2025/05/01", 7) => r#"{"response":{"max_id":"6"}}"#,
+            ("2025/05/02", 0 | 7) => {
+               r#"{"response":{"max_id":7,"results":[
+               {"partnerid":10500,"date":"2025/05/02","line_item_type":"MicroTxn",
+                "appid":1099,"game_item_id":1,"gross_units_sold":2}
+            ]}}"#
+            },
+            _ => panic!("Unexpected cursor"),
+         };
+         decode_response(http::Response::new(body).into()).await
+      }
    }
 
    struct Credentials(SecretString);
@@ -349,22 +442,39 @@ mod poll_tests {
          .await
          .unwrap();
       sqlx::query(
-         "INSERT INTO steam_partner_highwatermark (batch_process_id, value) VALUES (?1, '42')",
+         "INSERT INTO steam_partner_highwatermark (batch_process_id, previous_value, value)
+          VALUES (?1, '0', '42')",
       )
-      .bind(batch)
+      .bind(batch.id)
+      .execute(&mut *transaction)
+      .await
+      .unwrap();
+      sqlx::query("INSERT INTO mer_application (steam_app_id, steam_app_name) VALUES (1099, 'B')")
+         .execute(&mut *transaction)
+         .await
+         .unwrap();
+      sqlx::query(
+         "INSERT INTO steam_detailed_sales_result
+             (application_id, batch_process_id, date, partnerid, line_item_type,
+              app_id, game_item_id, gross_units_sold)
+          SELECT application_id, ?1, '2025-05-02', 10500, 'MicroTxn', 1099, 1, 5
+          FROM mer_application WHERE steam_app_id = 1099",
+      )
+      .bind(batch.id)
       .execute(&mut *transaction)
       .await
       .unwrap();
       BatchProcessHandler
-         .close_batch_process(&mut transaction, batch, BatchOutcome::Successful)
+         .close_batch_process(&mut transaction, batch.id, BatchOutcome::Successful)
          .await
          .unwrap();
       transaction.commit().await.unwrap();
 
       let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+      let names = HashSet::new();
       let invalid = Some("STEAM_INVALID_RESPONSE");
       let regression = Some("STEAM_WATERMARK_REGRESSION");
-      let mut last_batch = batch;
+      let mut last_batch = batch.id;
       for (body, code) in [
          (
             r#"{"response":{"dates":null,"result_highwatermark":"42"}}"#,
@@ -380,6 +490,14 @@ mod poll_tests {
             regression,
          ),
          (r#"{"response":{"result_highwatermark":"42"}}"#, None),
+         (
+            r#"{"response":{"dates":["2025/05/01"],"result_highwatermark":"43"}}"#,
+            Some("STEAM_CURSOR_REGRESSION"),
+         ),
+         (
+            r#"{"response":{"dates":["2025/05/02"],"result_highwatermark":"43"}}"#,
+            Some("STEAM_DUPLICATE_SALES_AGGREGATE"),
+         ),
       ] {
          let steam = SteamSource::builder()
             .client(Box::new(FixtureClient(body)))
@@ -388,7 +506,7 @@ mod poll_tests {
             .batch_processes(BatchProcessHandler)
             .build();
          let result = steam
-            .poll(ProducerContext::new(&credentials, &outbox))
+            .poll(ProducerContext::new(&credentials, &outbox, &names))
             .await;
          let status = if code.is_some() {
             "failed"
@@ -423,6 +541,14 @@ mod poll_tests {
             "{body}"
          );
       }
+      let prior: Vec<(i64, i64)> = sqlx::query_as(
+         "SELECT batch_process_id, gross_units_sold FROM steam_detailed_sales_result
+          WHERE date = '2025-05-02'",
+      )
+      .fetch_all(&mut *outbox.connection().await.unwrap())
+      .await
+      .unwrap();
+      assert_eq!(prior, [(batch.id, 5)]);
       drop(outbox);
       let _ = fs::remove_file(path);
    }
