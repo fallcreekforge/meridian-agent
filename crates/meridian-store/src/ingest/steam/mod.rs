@@ -18,12 +18,12 @@ pub use sales::{
    SteamSalesDate,
 };
 
-/// Highest verified acknowledgement and whether the destination has since
-/// reported a lower or missing checkpoint.
+/// Highest verified acknowledgement and the batch that reported the latest
+/// unresolved lower or missing checkpoint.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SteamDestinationCheckpoint {
-   pub acknowledged:            u64,
-   pub requires_reconciliation: bool,
+   pub acknowledged:        u64,
+   pub regression_batch_id: Option<i64>,
 }
 
 /// Persistence operations specific to Steam collection.

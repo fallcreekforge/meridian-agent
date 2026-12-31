@@ -487,6 +487,83 @@ async fn regression_preserves_pending_messages_and_local_progress_can_lead() {
       .unwrap();
 }
 
+struct DelayedDestination(Arc<Barrier>);
+
+#[async_trait]
+impl SteamDestination for DelayedDestination {
+   async fn committed_watermark(&self) -> Result<Option<u64>, DestinationWatermarkError> {
+      let reply = Ok(Some(12));
+      self.0.wait().await;
+      self.0.wait().await;
+      reply
+   }
+}
+
+#[tokio::test]
+async fn a_delayed_destination_reply_cannot_clear_a_newer_regression() {
+   let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+   let names = HashSet::from([String::from("Synthetic game")]);
+   for already_blocked in [false, true] {
+      let (_database, outbox) = Database::open("delayed-reply").await;
+      register(&outbox).await;
+      let context = || ProducerContext::new(&credentials, &outbox, &names);
+      source(Ok(Some(12)), Some(12), Some(12), &[])
+         .poll(context())
+         .await
+         .unwrap();
+      if already_blocked {
+         assert_regression(source(Ok(None), None, None, &[]), context()).await;
+      }
+      let pause = Arc::new(Barrier::new(2));
+      let late = SteamSource::builder()
+         .client(Box::new(Client {
+            expected: Some(12),
+            returned: Some(13),
+            dates:    &[],
+         }))
+         .destination(Box::new(DelayedDestination(Arc::clone(&pause))))
+         .ingest(Box::new(SqliteSteamIngest))
+         .batch_processes(BatchProcessHandler)
+         .build();
+      timeout(Duration::from_secs(5), async {
+         tokio::join!(assert_regression(late, context()), async {
+            pause.wait().await;
+            assert_regression(source(Ok(Some(9)), None, None, &[]), context()).await;
+            pause.wait().await;
+         });
+      })
+      .await
+      .unwrap();
+      assert_regression(
+         source(Err(DestinationWatermarkError::Unavailable), None, None, &[]),
+         context(),
+      )
+      .await;
+      let state: (String, bool, i64, i64) = sqlx::query_as(
+         "SELECT value, requires_reconciliation,
+                 (SELECT count(*) FROM steam_partner_highwatermark),
+                 (SELECT count(*) FROM mer_outbox_message)
+          FROM steam_destination_highwatermark",
+      )
+      .fetch_one(&mut *outbox.connection().await.unwrap())
+      .await
+      .unwrap();
+      assert_eq!(state, (String::from("12"), true, 0, 0));
+      source(Ok(Some(12)), Some(12), Some(13), &[])
+         .poll(context())
+         .await
+         .unwrap();
+      let resumed: (bool, i64) = sqlx::query_as(
+         "SELECT requires_reconciliation, (SELECT count(*) FROM mer_outbox_message)
+          FROM steam_destination_highwatermark",
+      )
+      .fetch_one(&mut *outbox.connection().await.unwrap())
+      .await
+      .unwrap();
+      assert_eq!(resumed, (false, 1));
+   }
+}
+
 struct OverlappingClient {
    pause: Option<Arc<Barrier>>,
    next:  u64,

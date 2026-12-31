@@ -28,9 +28,11 @@ and atomic source-data, checkpoint, and outbox updates belong in this crate.
 
 For the installation's Steam partner, `steam_destination_highwatermark` retains the highest
 verified destination acknowledgement independently of local collection. A lower or explicitly
-absent checkpoint sets `requires_reconciliation` without lowering the stored value or modifying
-pending messages. Commit this flag before reporting the failure. Only a verified acknowledgement
-at or above the saved value clears it. Only successful financial batches in
+absent checkpoint records the reporting batch in `regression_batch_process_id` without lowering
+the stored value or modifying pending messages. This reference determines the
+`requires_reconciliation` flag. Commit it before reporting the failure. Only a request that
+observed the same regression batch before contacting the destination can clear the flag by
+confirming the saved value or higher. Only successful financial batches in
 `steam_partner_highwatermark` establish local progress. Store both watermarks as decimal text
 and compare their unsigned 64-bit values numerically.
 

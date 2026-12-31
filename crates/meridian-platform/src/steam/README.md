@@ -555,7 +555,8 @@ Sales dates use Pacific Time; wishlist dates use GMT. Accepted date formats: `YY
 Start discovery at the greater of the locally committed watermark and the highest verified
 destination watermark. Remember destination acknowledgements across restarts, including polls
 with no changed dates. A fresh reply below the saved acknowledgement or confirming its
-absence blocks ingestion until the destination confirms the saved value or a higher one.
+absence blocks ingestion. Only a poll that observed the latest regression before requesting
+confirmation can resume ingestion at the saved value or higher.
 This block survives restarts and outages. Local progress can lead while deliveries are pending.
 During an outage, either stored watermark permits discovery if reconciliation is clear.
 Start at zero when the destination confirms it has no checkpoint and neither watermark

@@ -101,8 +101,10 @@ transaction as the end time.
 
 The source persists the highest verified destination acknowledgement separately from the
 local ingestion checkpoint. A destination response below that acknowledgement or confirming
-its absence sets a durable reconciliation flag. The source rejects discovery, offline retries
-and in-flight writes until the destination confirms at least the saved acknowledgement.
+its absence records the batch ID of the latest regression. The source blocks discovery,
+offline retries and in-flight writes until a poll that observed that regression at batch
+opening confirms at least the saved acknowledgement. A delayed reply cannot clear a
+regression recorded after its batch opened.
 Otherwise, discovery uses the greater of the stored values, even during a destination outage.
 The source rechecks both local progress and the discovery start under the finalization write lock.
 
@@ -153,13 +155,13 @@ SyncEngine
 
 SteamSource::poll (injected source)
   └──► financial_ingestion
-         ├──► BatchProcessHandler → open financial batch with local ID and UUID → commit
+         ├──► BatchProcessHandler → open financial batch → snapshot destination state → commit
+         ├──► SteamDestination → request verified progress
+         ├──► discovery_checkpoint → short write transaction
+         │      ├──► dyn SteamIngest → recheck acknowledgement and regression batch ID
+         │      └──► commit acknowledgement and reconciliation state
+         ├──► reconciliation required → fail before Steam requests
          ├──► collect_financial_data
-         │      ├──► SteamDestination → request verified progress
-         │      ├──► discovery_checkpoint → short write transaction
-         │      │      ├──► dyn SteamIngest → compare reply with saved acknowledgement
-         │      │      └──► commit acknowledgement and reconciliation state
-         │      ├──► reconciliation required → fail before Steam requests
          │      ├──► SteamClient → GetChangedDatesForPartner
          │      └──► advanced → collect_changed_dates → up to 4 concurrent dates
          │             └──► collect_detailed_sales → SteamClient → GetDetailedSales

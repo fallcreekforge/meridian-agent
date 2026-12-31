@@ -130,7 +130,7 @@ impl DiscoveryCheckpoint {
       local: Option<u64>,
       destination: Option<SteamDestinationCheckpoint>,
    ) -> Result<Self, SteamError> {
-      if destination.is_some_and(|saved| saved.requires_reconciliation) {
+      if destination.is_some_and(|saved| saved.regression_batch_id.is_some()) {
          return Err(DestinationWatermarkError::Regression.into());
       }
       let previous = local.max(destination.map(|saved| saved.acknowledged));
@@ -175,8 +175,8 @@ impl SteamSource {
    async fn collect_financial_data(
       &self,
       context: &ProducerContext<'_>,
+      checkpoint: DiscoveryCheckpoint,
    ) -> Result<Option<FinancialCollection>, SteamError> {
-      let checkpoint = self.discovery_checkpoint(context).await?;
       let meridian = checkpoint.previous.unwrap_or_default();
       let key = context.credential_store.get(CredentialKey::SteamFinancial);
       let changes = self
@@ -216,6 +216,8 @@ impl SteamSource {
    async fn discovery_checkpoint(
       &self,
       context: &ProducerContext<'_>,
+      batch_id: i64,
+      observed: Option<SteamDestinationCheckpoint>,
    ) -> Result<DiscoveryCheckpoint, SteamError> {
       let response = self.destination.committed_watermark().await;
       let mut transaction = context
@@ -232,10 +234,18 @@ impl SteamSource {
             // A confirmed absence contradicts any prior acknowledgement.
             // Pending messages can legitimately put local progress ahead.
             let previous = saved.map(|checkpoint| checkpoint.acknowledged);
+            // Only a request that observed this specific regression can clear
+            // it. Another contradiction can arrive while the flag stays set.
+            if verified >= previous
+               && saved != observed
+               && saved.is_some_and(|checkpoint| checkpoint.regression_batch_id.is_some())
+            {
+               return Err(DestinationWatermarkError::Regression.into());
+            }
             let updated = previous.max(verified).map(|acknowledged| {
                SteamDestinationCheckpoint {
                   acknowledged,
-                  requires_reconciliation: verified < previous,
+                  regression_batch_id: (verified < previous).then_some(batch_id),
                }
             });
             if let Some(checkpoint) = updated
@@ -351,16 +361,20 @@ impl SteamSource {
             BatchProcessType::FinancialIngestion,
          )
          .await?;
+      let observed = self.ingest.destination_checkpoint(&mut transaction).await;
       transaction.commit().await.map_err(OutboxError::from)?;
 
-      let result = match self.collect_financial_data(context).await {
-         Ok(collection) => {
-            self
-               .finalize_financial_data(context, batch, collection)
-               .await
-         },
-         Err(error) => Err(error),
-      };
+      let result = async {
+         let observed = observed.map_err(SteamError::LocalWatermark)?;
+         let checkpoint = self
+            .discovery_checkpoint(context, batch.id, observed)
+            .await?;
+         let collection = self.collect_financial_data(context, checkpoint).await?;
+         self
+            .finalize_financial_data(context, batch, collection)
+            .await
+      }
+      .await;
       if let Err(error) = result {
          // Any failed finalization transaction has dropped and rolled back.
          let mut transaction = context.begin_write().await?;

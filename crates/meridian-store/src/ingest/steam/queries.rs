@@ -45,19 +45,19 @@ pub(super) async fn committed_watermark(
 pub(super) async fn destination_checkpoint(
    transaction: &mut SqliteTransaction<'_>,
 ) -> Result<Option<SteamDestinationCheckpoint>, OutboxError> {
-   let stored: Option<(String, bool)> = sqlx::query_as(
-      "SELECT value, requires_reconciliation FROM steam_destination_highwatermark
+   let stored: Option<(String, Option<i64>)> = sqlx::query_as(
+      "SELECT value, regression_batch_process_id FROM steam_destination_highwatermark
        WHERE destination_highwatermark_id = 1",
    )
    .fetch_optional(&mut **transaction)
    .await?;
    stored
-      .map(|(value, requires_reconciliation)| {
+      .map(|(value, regression_batch_id)| {
          Ok(SteamDestinationCheckpoint {
             acknowledged: value
                .parse()
                .map_err(|_| OutboxError::InvalidSteamWatermark)?,
-            requires_reconciliation,
+            regression_batch_id,
          })
       })
       .transpose()
@@ -69,13 +69,13 @@ pub(super) async fn save_destination_checkpoint(
 ) -> Result<(), OutboxError> {
    sqlx::query(
       "INSERT INTO steam_destination_highwatermark
-         (destination_highwatermark_id, value, requires_reconciliation)
+         (destination_highwatermark_id, value, regression_batch_process_id)
        VALUES (1, ?1, ?2) ON CONFLICT (destination_highwatermark_id)
        DO UPDATE SET value = excluded.value,
-                     requires_reconciliation = excluded.requires_reconciliation",
+                     regression_batch_process_id = excluded.regression_batch_process_id",
    )
    .bind(checkpoint.acknowledged.to_string())
-   .bind(checkpoint.requires_reconciliation)
+   .bind(checkpoint.regression_batch_id)
    .execute(&mut **transaction)
    .await?;
    Ok(())
