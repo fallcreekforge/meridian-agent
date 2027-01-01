@@ -418,12 +418,12 @@ mod poll_tests {
       }
    }
 
-   struct EmptyDestination;
+   struct FixtureDestination;
 
    #[async_trait]
-   impl SteamDestination for EmptyDestination {
+   impl SteamDestination for FixtureDestination {
       async fn committed_watermark(&self) -> Result<Option<u64>, DestinationWatermarkError> {
-         Ok(None)
+         Ok(Some(42))
       }
    }
 
@@ -501,7 +501,7 @@ mod poll_tests {
       ] {
          let steam = SteamSource::builder()
             .client(Box::new(FixtureClient(body)))
-            .destination(Box::new(EmptyDestination))
+            .destination(Box::new(FixtureDestination))
             .ingest(Box::new(SqliteSteamIngest))
             .batch_processes(BatchProcessHandler)
             .build();

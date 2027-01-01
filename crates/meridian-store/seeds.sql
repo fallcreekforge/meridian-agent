@@ -41,10 +41,14 @@ WHERE NOT EXISTS (
     WHERE name = 'open'
 );
 
+WITH delivery_states (name) AS (
+    VALUES ('pending'), ('acknowledged'), ('superseded')
+)
+
 INSERT INTO mer_delivery_state (name)
-SELECT 'pending'
+SELECT delivery_states.name
+FROM delivery_states
 WHERE NOT EXISTS (
-    SELECT 1
-    FROM mer_delivery_state
-    WHERE name = 'pending'
+    SELECT 1 FROM mer_delivery_state
+    WHERE mer_delivery_state.name = delivery_states.name
 );

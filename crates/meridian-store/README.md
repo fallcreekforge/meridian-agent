@@ -10,7 +10,8 @@ persistence, platform adapters, and local orchestration. These types live in
 and implementation status.
 
 `Ingest` defines how a platform queues a batch of messages. `SteamIngest` extends it with
-partner checkpoints, destination acknowledgements and complete sales date replacement.
+partner checkpoints, destination acknowledgements, pending coverage, supersession and
+complete sales date replacement.
 `SqliteSteamIngest` implements both traits. Platform adapters share a `BatchProcessHandler`
 for batch lifecycle operations. The public
 `meridian_store::Outbox::begin_write` method starts a SQLite `BEGIN IMMEDIATE` transaction
@@ -26,15 +27,26 @@ Platform adapters start write transactions through `ProducerContext::begin_write
 `SenderContext::begin_write`. Both methods delegate to `Outbox::begin_write`. SQLite operations
 and atomic source-data, checkpoint, and outbox updates belong in this crate.
 
-For the installation's Steam partner, `steam_destination_highwatermark` retains the highest
-verified destination acknowledgement independently of local collection. A lower or explicitly
-absent checkpoint records the reporting batch in `regression_batch_process_id` without lowering
-the stored value or modifying pending messages. This reference determines the
-`requires_reconciliation` flag. Commit it before reporting the failure. Only a request that
-observed the same regression batch before contacting the destination can clear the flag by
-confirming the saved value or higher. Only successful financial batches in
-`steam_partner_highwatermark` establish local progress. Store both watermarks as decimal text
-and compare their unsigned 64-bit values numerically.
+For the installation's Steam partner, `steam_destination_highwatermark` stores the latest
+verified position and the highest acknowledgement independently of local collection.
+The checkpoint stores the same ordered AppIDs as the financial batches. Validate the
+selection on every checkpoint read and write, including polls with no changed dates.
+Compare decimal watermark text as unsigned 64-bit values.
+
+`regression_batch_process_id` identifies the latest repair observation and determines the
+`requires_reconciliation` flag. Persist the claim and `required_through` before recollection.
+The collector holds an exclusive OS lock on `<database>.steam-repair.lock` through finalization.
+Leave this empty file in place so concurrent processes share the lock. Dropping the guard
+or exiting the process releases ownership. A competing poll can record a changed destination
+position, which invalidates the previous claim. Recheck the claim under the final write lock.
+A failed repair preserves the hold and pending messages.
+
+Only successful financial batches in `steam_partner_highwatermark` establish local progress.
+Each queued batch records its ordered AppIDs, including advances with no operations.
+`SteamIngest::pending_coverage` checks the range chain and complete V1 envelopes for that
+selection. Delivery states are independent of collection outcomes. Superseded messages
+retain their source batch and link to the replacement when recollection supersedes them.
+An acknowledgement requires confirmation of batch application.
 
 `SteamIngest::replace_sales_date` takes a complete Pacific date from one Steam partner and
 records its row count in `steam_collected_date`. The count belongs to the batch and survives

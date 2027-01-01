@@ -1,3 +1,8 @@
+use std::{
+   collections::HashSet,
+   fs::File,
+};
+
 use async_trait::async_trait;
 
 use super::Ingest;
@@ -7,6 +12,7 @@ use crate::{
 };
 
 mod adapter;
+mod coverage;
 mod envelopes;
 mod queries;
 mod sales;
@@ -18,12 +24,32 @@ pub use sales::{
    SteamSalesDate,
 };
 
-/// Highest verified acknowledgement and the batch that reported the latest
-/// unresolved lower or missing checkpoint.
+/// Latest verified position, historical acknowledgement and any outstanding
+/// repair.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct SteamDestinationCheckpoint {
-   pub acknowledged:        u64,
-   pub regression_batch_id: Option<i64>,
+   pub verified:     u64,
+   pub acknowledged: u64,
+   pub repair:       Option<SteamRepair>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SteamRepair {
+   pub batch_id:         i64,
+   pub required_through: u64,
+}
+
+/// Exclusive ownership lasts until the collection completes or is cancelled.
+pub struct SteamRepairGuard {
+   _lock: File,
+}
+
+/// Highest local progress and whether pending batches cover it from the
+/// destination.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct SteamPendingCoverage {
+   pub through:  u64,
+   pub complete: bool,
 }
 
 /// Persistence operations specific to Steam collection.
@@ -40,12 +66,37 @@ pub trait SteamIngest: Ingest {
    async fn destination_checkpoint(
       &self,
       transaction: &mut SqliteTransaction<'_>,
+      application_names: &HashSet<String>,
    ) -> Result<Option<SteamDestinationCheckpoint>, OutboxError>;
 
    async fn save_destination_checkpoint(
       &self,
       transaction: &mut SqliteTransaction<'_>,
       checkpoint: SteamDestinationCheckpoint,
+      application_names: &HashSet<String>,
+   ) -> Result<(), OutboxError>;
+
+   /// Acquire repair ownership without waiting for an existing collector.
+   async fn try_claim_repair(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+   ) -> Result<Option<SteamRepairGuard>, OutboxError>;
+
+   /// Verify the pending chain for this selection, including empty advances.
+   async fn pending_coverage(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+      from: u64,
+      application_names: &HashSet<String>,
+   ) -> Result<SteamPendingCoverage, OutboxError>;
+
+   /// Retire obsolete pending messages, linking them to a replacement when
+   /// repairing.
+   async fn supersede_pending(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+      through: u64,
+      replacement: Option<i64>,
    ) -> Result<(), OutboxError>;
 
    /// Store the discovery range alongside the complete collection.

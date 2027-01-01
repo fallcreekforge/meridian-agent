@@ -5,6 +5,7 @@ use super::{
    support::TestDatabase,
 };
 use crate::{
+   BatchOutcome,
    BatchProcessHandler,
    BatchProcessIdentity,
    BatchProcessType,
@@ -80,6 +81,66 @@ async fn collect(
       .await
       .unwrap();
    }
+}
+
+#[tokio::test]
+async fn coverage_requires_every_fragment_and_a_single_pending_disposition() {
+   let database = TestDatabase::new();
+   let outbox = database.open().await;
+   let (mut tx, batch) = start(&outbox).await;
+   collect(&mut tx, batch.id, "2026-01-03", 3, &"x".repeat(600_000)).await;
+   let names = selection();
+   let ids = SqliteSteamIngest
+      .enqueue_messages(&mut tx, batch, &names)
+      .await
+      .unwrap();
+   assert_eq!(ids.len(), 3);
+   BatchProcessHandler
+      .close_batch_process(&mut tx, batch.id, BatchOutcome::Successful)
+      .await
+      .unwrap();
+   let coverage = SqliteSteamIngest
+      .pending_coverage(&mut tx, 10, &names)
+      .await
+      .unwrap();
+   assert!(coverage.complete);
+   assert_eq!(coverage.through, 12);
+   assert!(
+      !SqliteSteamIngest
+         .pending_coverage(&mut tx, 11, &names)
+         .await
+         .unwrap()
+         .complete
+   );
+
+   sqlx::query(
+      "UPDATE mer_outbox_message SET delivery_state_id =
+       (SELECT delivery_state_id FROM mer_delivery_state WHERE name = 'acknowledged')
+       WHERE outbox_message_id = 2",
+   )
+   .execute(&mut *tx)
+   .await
+   .unwrap();
+   assert!(
+      !SqliteSteamIngest
+         .pending_coverage(&mut tx, 10, &names)
+         .await
+         .unwrap()
+         .complete
+   );
+   sqlx::query("DELETE FROM mer_outbox_message WHERE outbox_message_id = 2")
+      .execute(&mut *tx)
+      .await
+      .unwrap();
+   assert!(
+      !SqliteSteamIngest
+         .pending_coverage(&mut tx, 10, &names)
+         .await
+         .unwrap()
+         .complete
+   );
+   tx.rollback().await.unwrap();
+   outbox.pool.close().await;
 }
 
 #[tokio::test]

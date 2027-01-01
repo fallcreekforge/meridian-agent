@@ -1,11 +1,20 @@
-use std::collections::HashSet;
+use std::{
+   collections::HashSet,
+   fs::{
+      File,
+      TryLockError,
+   },
+};
 
 use async_trait::async_trait;
 
 use super::{
    SteamDestinationCheckpoint,
    SteamIngest,
+   SteamPendingCoverage,
+   SteamRepairGuard,
    SteamSalesDate,
+   coverage,
    envelopes::EnvelopeBatch,
    queries,
 };
@@ -41,16 +50,56 @@ impl SteamIngest for SqliteSteamIngest {
    async fn destination_checkpoint(
       &self,
       transaction: &mut SqliteTransaction<'_>,
+      application_names: &HashSet<String>,
    ) -> Result<Option<SteamDestinationCheckpoint>, OutboxError> {
-      queries::destination_checkpoint(transaction).await
+      queries::destination_checkpoint(transaction, application_names).await
    }
 
    async fn save_destination_checkpoint(
       &self,
       transaction: &mut SqliteTransaction<'_>,
       checkpoint: SteamDestinationCheckpoint,
+      application_names: &HashSet<String>,
    ) -> Result<(), OutboxError> {
-      queries::save_destination_checkpoint(transaction, checkpoint).await
+      queries::save_destination_checkpoint(transaction, checkpoint, application_names).await
+   }
+
+   async fn try_claim_repair(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+   ) -> Result<Option<SteamRepairGuard>, OutboxError> {
+      // Keep the file in place so every process locks the same inode. Only
+      // the open handle owns the lock, even after an interrupted repair.
+      let path = queries::database_path(transaction).await?;
+      let file = File::options()
+         .write(true)
+         .create(true)
+         .truncate(false)
+         .open(format!("{path}.steam-repair.lock"))
+         .map_err(OutboxError::SteamRepairLock)?;
+      match file.try_lock() {
+         Ok(()) => Ok(Some(SteamRepairGuard { _lock: file })),
+         Err(TryLockError::WouldBlock) => Ok(None),
+         Err(TryLockError::Error(error)) => Err(OutboxError::SteamRepairLock(error)),
+      }
+   }
+
+   async fn pending_coverage(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+      from: u64,
+      application_names: &HashSet<String>,
+   ) -> Result<SteamPendingCoverage, OutboxError> {
+      coverage::pending_coverage(transaction, from, application_names).await
+   }
+
+   async fn supersede_pending(
+      &self,
+      transaction: &mut SqliteTransaction<'_>,
+      through: u64,
+      replacement: Option<i64>,
+   ) -> Result<(), OutboxError> {
+      queries::supersede_pending(transaction, through, replacement).await
    }
 
    async fn insert_watermark(
@@ -86,6 +135,7 @@ impl Ingest for SqliteSteamIngest {
          .ok_or(OutboxError::AgentNotRegistered)?;
       let (previous, next) = queries::batch_range(transaction, batch).await?;
       let games = queries::configured_games(transaction, application_names).await?;
+      queries::bind_selection(transaction, batch.id, &queries::selection_ids(&games)?).await?;
       let dates = queries::collected_dates(transaction, batch.id).await?;
       let mut envelopes = EnvelopeBatch::new(registration, batch.uuid, previous, next)?;
       for (local_id, game) in games {
