@@ -17,7 +17,7 @@ use crate::{
    SyncEnvelopeV1,
 };
 
-const MAX_BYTES: usize = 1024 * 1024;
+pub(super) const MAX_BYTES: usize = 1024 * 1024;
 
 type Applications = Vec<ApplicationFinancialsV1>;
 

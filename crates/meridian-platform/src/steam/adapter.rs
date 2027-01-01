@@ -17,6 +17,9 @@ use meridian_store::{
    Platform,
    SteamDestinationCheckpoint,
    SteamIngest,
+   SteamPendingCoverage,
+   SteamRepair,
+   SteamRepairGuard,
    SteamSalesDate,
 };
 use thiserror::Error;
@@ -46,6 +49,10 @@ pub enum SteamError {
    ClientInitialization(#[source] reqwest::Error),
    #[error("Unrecognized game listed in configuration file")]
    UnrecognizedGame,
+   #[error("The configured Steam applications differ from the saved checkpoint.")]
+   ScopeMismatch,
+   #[error("Another collector is repairing Steam financial data.")]
+   RepairInProgress,
    #[error("Could not read the local Steam watermark.")]
    LocalWatermark(#[source] OutboxError),
    #[error(transparent)]
@@ -54,6 +61,13 @@ pub enum SteamError {
    Client(#[from] SteamClientError),
    #[error("Steam returned watermark {steam} below Meridian watermark {meridian}.")]
    WatermarkRegression { steam: u64, meridian: u64 },
+   #[error(
+      "Steam returned watermark {steam} before the required repair target {required_through}."
+   )]
+   IncompleteRepair {
+      steam:            u64,
+      required_through: u64,
+   },
    #[error("Steam financial progress changed during collection. Retry from the new checkpoint.")]
    StaleCollection,
    #[error("Steam returned a sales cursor below the requested cursor.")]
@@ -67,8 +81,18 @@ pub enum SteamError {
 }
 
 impl SteamError {
+   fn checkpoint_error(error: OutboxError) -> Self {
+      match error {
+         OutboxError::SteamScopeMismatch => Self::ScopeMismatch,
+         OutboxError::UnresolvedSteamApplication => Self::UnrecognizedGame,
+         other => Self::LocalWatermark(other),
+      }
+   }
+
    fn code(&self) -> &'static str {
       match *self {
+         Self::ScopeMismatch => "STEAM_SCOPE_MISMATCH",
+         Self::RepairInProgress => "STEAM_REPAIR_IN_PROGRESS",
          Self::LocalWatermark(_) => "STEAM_LOCAL_WATERMARK_FAILED",
          Self::Destination(DestinationWatermarkError::Unavailable) => {
             "DESTINATION_WATERMARK_UNAVAILABLE"
@@ -82,6 +106,7 @@ impl SteamError {
          Self::Client(SteamClientError::Rejected) => "STEAM_REQUEST_REJECTED",
          Self::Client(SteamClientError::InvalidResponse) => "STEAM_INVALID_RESPONSE",
          Self::WatermarkRegression { .. } => "STEAM_WATERMARK_REGRESSION",
+         Self::IncompleteRepair { .. } => "STEAM_INCOMPLETE_REPAIR",
          Self::StaleCollection => "STEAM_STALE_COLLECTION",
          Self::CursorRegression => "STEAM_CURSOR_REGRESSION",
          Self::DuplicateSalesAggregate => "STEAM_DUPLICATE_SALES_AGGREGATE",
@@ -103,10 +128,7 @@ pub enum DestinationWatermarkError {
    Unavailable,
    #[error("The Steam destination watermark could not be verified.")]
    Invalid,
-   #[error(
-      "The destination must confirm its saved Steam checkpoint or a higher value before ingestion \
-       can resume."
-   )]
+   #[error("The Steam destination checkpoint changed during reconciliation.")]
    Regression,
 }
 
@@ -119,29 +141,62 @@ pub trait SteamDestination: Send + Sync {
    async fn committed_watermark(&self) -> Result<Option<u64>, DestinationWatermarkError>;
 }
 
-#[derive(Eq, PartialEq)]
-struct DiscoveryCheckpoint {
-   local:    Option<u64>,
-   previous: Option<u64>,
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FinancialIngestionPlan {
+   Continue {
+      from: u64,
+   },
+   Recollect {
+      from:             u64,
+      required_through: u64,
+   },
 }
 
-impl DiscoveryCheckpoint {
-   fn new(
-      local: Option<u64>,
-      destination: Option<SteamDestinationCheckpoint>,
-   ) -> Result<Self, SteamError> {
-      if destination.is_some_and(|saved| saved.regression_batch_id.is_some()) {
-         return Err(DestinationWatermarkError::Regression.into());
+impl FinancialIngestionPlan {
+   fn start(self) -> u64 {
+      match self {
+         Self::Continue { from } | Self::Recollect { from, .. } => from,
       }
-      let previous = local.max(destination.map(|saved| saved.acknowledged));
-      Ok(Self { local, previous })
+   }
+
+   fn select(
+      verified: u64,
+      saved: Option<SteamDestinationCheckpoint>,
+      coverage: SteamPendingCoverage,
+   ) -> Self {
+      let acknowledged = saved.map_or(verified, |state| state.acknowledged);
+      let required = saved
+         .and_then(|state| state.repair)
+         .map_or(0, |repair| repair.required_through);
+      let target = coverage.through.max(acknowledged).max(required);
+      let regression = saved.is_some_and(|state| {
+         verified < state.verified || (state.repair.is_some() && verified < acknowledged)
+      });
+      if verified < target && (regression || !coverage.complete || coverage.through < target) {
+         Self::Recollect {
+            from:             verified,
+            required_through: target,
+         }
+      } else {
+         Self::Continue {
+            from: verified.max(coverage.through),
+         }
+      }
    }
 }
 
+struct DiscoveryCheckpoint {
+   local:         Option<u64>,
+   destination:   Option<SteamDestinationCheckpoint>,
+   coverage:      SteamPendingCoverage,
+   plan:          FinancialIngestionPlan,
+   deferred:      Option<SteamDestinationCheckpoint>,
+   _repair_guard: Option<SteamRepairGuard>,
+}
+
 struct FinancialCollection {
-   checkpoint: DiscoveryCheckpoint,
-   next:       u64,
-   dates:      Vec<SteamSalesDate>,
+   next:  u64,
+   dates: Vec<SteamSalesDate>,
 }
 
 /// A Steam platform source with an injected client and store handles.
@@ -175,14 +230,24 @@ impl SteamSource {
    async fn collect_financial_data(
       &self,
       context: &ProducerContext<'_>,
-      checkpoint: DiscoveryCheckpoint,
+      plan: FinancialIngestionPlan,
    ) -> Result<Option<FinancialCollection>, SteamError> {
-      let meridian = checkpoint.previous.unwrap_or_default();
+      let meridian = plan.start();
       let key = context.credential_store.get(CredentialKey::SteamFinancial);
       let changes = self
          .client
          .get_changed_dates_for_partner(key, meridian)
          .await?;
+      if let FinancialIngestionPlan::Recollect {
+         required_through, ..
+      } = plan
+         && changes.result_highwatermark < required_through
+      {
+         return Err(SteamError::IncompleteRepair {
+            steam: changes.result_highwatermark,
+            required_through,
+         });
+      }
       match changes.result_highwatermark.cmp(&meridian) {
          Ordering::Equal if changes.dates.is_empty() => Ok(None),
          Ordering::Equal => Err(SteamClientError::InvalidResponse.into()),
@@ -205,7 +270,6 @@ impl SteamSource {
             // completion order.
             dates.sort_unstable_by(|left, right| left.date.cmp(&right.date));
             Ok(Some(FinancialCollection {
-               checkpoint,
                next: changes.result_highwatermark,
                dates,
             }))
@@ -226,65 +290,130 @@ impl SteamSource {
          .map_err(SteamError::Persistence)?;
       let saved = self
          .ingest
-         .destination_checkpoint(&mut transaction)
+         .destination_checkpoint(&mut transaction, context.application_names)
          .await
-         .map_err(SteamError::LocalWatermark)?;
-      let destination = match response {
-         Ok(verified) => {
-            // A confirmed absence contradicts any prior acknowledgement.
-            // Pending messages can legitimately put local progress ahead.
-            let previous = saved.map(|checkpoint| checkpoint.acknowledged);
-            // Only a request that observed this specific regression can clear
-            // it. Another contradiction can arrive while the flag stays set.
-            if verified >= previous
-               && saved != observed
-               && saved.is_some_and(|checkpoint| checkpoint.regression_batch_id.is_some())
-            {
+         .map_err(SteamError::checkpoint_error)?;
+      let verified = match response {
+         Ok(value) => {
+            if saved != observed {
                return Err(DestinationWatermarkError::Regression.into());
             }
-            let updated = previous.max(verified).map(|acknowledged| {
-               SteamDestinationCheckpoint {
-                  acknowledged,
-                  regression_batch_id: (verified < previous).then_some(batch_id),
-               }
-            });
-            if let Some(checkpoint) = updated
-               && updated != saved
-            {
-               self
-                  .ingest
-                  .save_destination_checkpoint(&mut transaction, checkpoint)
-                  .await
-                  .map_err(SteamError::Persistence)?;
-            }
-            updated
+            Some(value.unwrap_or_default())
          },
-         Err(DestinationWatermarkError::Unavailable) => saved,
+         Err(DestinationWatermarkError::Unavailable) => saved.map(|state| state.verified),
          Err(error) => return Err(error.into()),
       };
       let local = self
          .ingest
          .committed_watermark(&mut transaction)
          .await
-         .map_err(SteamError::LocalWatermark)?;
-      // Commit a contradiction before failing this poll so an outage or a
-      // restart cannot bypass reconciliation.
+         .map_err(SteamError::checkpoint_error)?;
+      let from = verified
+         .or(local)
+         .ok_or(DestinationWatermarkError::Unavailable)?;
+      let coverage = self
+         .ingest
+         .pending_coverage(&mut transaction, from, context.application_names)
+         .await
+         .map_err(SteamError::checkpoint_error)?;
+      let Some(verified) = verified else {
+         if !coverage.complete || coverage.through > from {
+            return Err(DestinationWatermarkError::Unavailable.into());
+         }
+         transaction
+            .commit()
+            .await
+            .map_err(OutboxError::from)
+            .map_err(SteamError::Persistence)?;
+         return Ok(DiscoveryCheckpoint {
+            local,
+            destination: None,
+            coverage,
+            plan: FinancialIngestionPlan::Continue { from },
+            deferred: None,
+            _repair_guard: None,
+         });
+      };
+      let plan = FinancialIngestionPlan::select(verified, saved, coverage);
+      let repair = match plan {
+         FinancialIngestionPlan::Recollect {
+            required_through, ..
+         } => {
+            Some(SteamRepair {
+               batch_id,
+               required_through,
+            })
+         },
+         FinancialIngestionPlan::Continue { .. } => None,
+      };
+      let repair_guard = if repair.is_some() {
+         self
+            .ingest
+            .try_claim_repair(&mut transaction)
+            .await
+            .map_err(SteamError::Persistence)?
+      } else {
+         None
+      };
+      // A competing poll can invalidate a stale start with fresh evidence,
+      // but repeated observations must leave the live claimant in place.
+      let busy = repair.is_some() && repair_guard.is_none();
+      if busy && saved.is_some_and(|state| state.verified == verified) {
+         return Err(SteamError::RepairInProgress);
+      }
+      let destination = SteamDestinationCheckpoint {
+         verified,
+         acknowledged: saved.map_or(verified, |state| state.acknowledged.max(verified)),
+         repair,
+      };
+      let mut deferred = None;
+      if saved != Some(destination) {
+         match self
+            .ingest
+            .save_destination_checkpoint(&mut transaction, destination, context.application_names)
+            .await
+         {
+            Ok(()) => {},
+            // The first sales pages may supply the configured AppIDs. Keep
+            // this observation private to the poll until resolution succeeds.
+            Err(OutboxError::UnresolvedSteamApplication)
+               if saved.is_none() && local.is_none() && repair.is_none() =>
+            {
+               deferred = Some(destination);
+            },
+            Err(error) => return Err(SteamError::checkpoint_error(error)),
+         }
+      }
+      if repair.is_none() && response.is_ok() && deferred.is_none() {
+         self
+            .ingest
+            .supersede_pending(&mut transaction, verified, None)
+            .await
+            .map_err(SteamError::Persistence)?;
+      }
       transaction
          .commit()
          .await
          .map_err(OutboxError::from)
          .map_err(SteamError::Persistence)?;
-      let checkpoint = DiscoveryCheckpoint::new(local, destination)?;
-      if response.is_err() && checkpoint.previous.is_none() {
-         return Err(DestinationWatermarkError::Unavailable.into());
+      if busy {
+         return Err(SteamError::RepairInProgress);
       }
-      Ok(checkpoint)
+      Ok(DiscoveryCheckpoint {
+         local,
+         destination: deferred.is_none().then_some(destination),
+         deferred,
+         coverage,
+         plan,
+         _repair_guard: repair_guard,
+      })
    }
 
    async fn finalize_financial_data(
       &self,
       context: &ProducerContext<'_>,
       batch: BatchProcessIdentity,
+      checkpoint: DiscoveryCheckpoint,
       collection: Option<FinancialCollection>,
    ) -> Result<(), SteamError> {
       let mut transaction = context
@@ -296,16 +425,24 @@ impl SteamSource {
          // commit. Reject any overlap, even if our ending watermark is higher.
          let destination = self
             .ingest
-            .destination_checkpoint(&mut transaction)
+            .destination_checkpoint(&mut transaction, context.application_names)
             .await
-            .map_err(SteamError::LocalWatermark)?;
+            .map_err(SteamError::checkpoint_error)?;
          let local = self
             .ingest
             .committed_watermark(&mut transaction)
             .await
-            .map_err(SteamError::LocalWatermark)?;
-         let current = DiscoveryCheckpoint::new(local, destination)?;
-         if current != collection.checkpoint {
+            .map_err(SteamError::checkpoint_error)?;
+         if local != checkpoint.local || destination != checkpoint.destination {
+            return Err(SteamError::StaleCollection);
+         }
+         let from = destination.map_or(checkpoint.plan.start(), |state| state.verified);
+         let coverage = self
+            .ingest
+            .pending_coverage(&mut transaction, from, context.application_names)
+            .await
+            .map_err(SteamError::checkpoint_error)?;
+         if coverage != checkpoint.coverage {
             return Err(SteamError::StaleCollection);
          }
          for date in collection.dates {
@@ -320,7 +457,7 @@ impl SteamSource {
             .insert_watermark(
                &mut transaction,
                batch.id,
-               collection.checkpoint.previous.unwrap_or_default(),
+               checkpoint.plan.start(),
                collection.next,
             )
             .await
@@ -335,8 +472,30 @@ impl SteamSource {
                   other => SteamError::Persistence(other),
                }
             })?;
+         let mut checkpoint_update = checkpoint.deferred;
+         if let Some(mut state) = destination
+            && state.repair.is_some()
+         {
+            self
+               .ingest
+               .supersede_pending(&mut transaction, collection.next, Some(batch.id))
+               .await
+               .map_err(SteamError::Persistence)?;
+            state.repair = None;
+            checkpoint_update = Some(state);
+         }
+         if let Some(state) = checkpoint_update {
+            self
+               .ingest
+               .save_destination_checkpoint(&mut transaction, state, context.application_names)
+               .await
+               .map_err(SteamError::checkpoint_error)?;
+         }
          BatchOutcome::Successful
       } else {
+         if checkpoint.deferred.is_some() {
+            return Err(SteamError::UnrecognizedGame);
+         }
          BatchOutcome::SuccessfulNoChange
       };
       self
@@ -361,17 +520,22 @@ impl SteamSource {
             BatchProcessType::FinancialIngestion,
          )
          .await?;
-      let observed = self.ingest.destination_checkpoint(&mut transaction).await;
+      let observed = self
+         .ingest
+         .destination_checkpoint(&mut transaction, context.application_names)
+         .await;
       transaction.commit().await.map_err(OutboxError::from)?;
 
       let result = async {
-         let observed = observed.map_err(SteamError::LocalWatermark)?;
+         let observed = observed.map_err(SteamError::checkpoint_error)?;
          let checkpoint = self
             .discovery_checkpoint(context, batch.id, observed)
             .await?;
-         let collection = self.collect_financial_data(context, checkpoint).await?;
+         let collection = self
+            .collect_financial_data(context, checkpoint.plan)
+            .await?;
          self
-            .finalize_financial_data(context, batch, collection)
+            .finalize_financial_data(context, batch, checkpoint, collection)
             .await
       }
       .await;
@@ -431,11 +595,59 @@ mod tests {
    use tokio::sync::oneshot;
 
    use super::{
+      FinancialIngestionPlan,
       MAX_CONCURRENT_DATES,
       SteamClientError,
+      SteamDestinationCheckpoint,
       SteamError,
+      SteamPendingCoverage,
       collect_changed_dates,
    };
+
+   #[test]
+   fn plan_uses_pending_coverage_and_the_highest_required_progress() {
+      use FinancialIngestionPlan::{
+         Continue,
+         Recollect,
+      };
+
+      let restored = SteamDestinationCheckpoint {
+         verified:     100,
+         acknowledged: 100,
+         repair:       None,
+      };
+      for (verified, saved, through, complete, expected) in [
+         (90, None, 90, true, Continue { from: 90 }),
+         (100, None, 90, true, Continue { from: 100 }),
+         (80, None, 90, true, Continue { from: 90 }),
+         (80, None, 90, false, Recollect {
+            from:             80,
+            required_through: 90,
+         }),
+         (80, Some(restored), 110, true, Recollect {
+            from:             80,
+            required_through: 110,
+         }),
+         (80, Some(restored), 90, true, Recollect {
+            from:             80,
+            required_through: 100,
+         }),
+         (0, None, 0, true, Continue { from: 0 }),
+         (0, Some(restored), 0, true, Recollect {
+            from:             0,
+            required_through: 100,
+         }),
+         (u64::MAX - 1, None, u64::MAX, true, Continue {
+            from: u64::MAX,
+         }),
+      ] {
+         let coverage = SteamPendingCoverage { through, complete };
+         assert_eq!(
+            FinancialIngestionPlan::select(verified, saved, coverage),
+            expected
+         );
+      }
+   }
 
    #[derive(Default)]
    struct PendingSales(RefCell<Vec<oneshot::Sender<Result<(), SteamError>>>>);

@@ -13,6 +13,7 @@ use sqlx::{
 
 use super::{
    SteamDestinationCheckpoint,
+   SteamRepair,
    SteamSalesDate,
 };
 use crate::{
@@ -42,42 +43,259 @@ pub(super) async fn committed_watermark(
    .await
 }
 
-pub(super) async fn destination_checkpoint(
+pub(super) struct PendingBatch {
+   pub id:        i64,
+   pub uuid:      Vec<u8>,
+   pub start:     u64,
+   pub end:       u64,
+   pub selection: Option<String>,
+   pub eligible:  bool,
+}
+
+/// Include the latest successful range even if every message has disappeared.
+/// Older ranges matter only while they still have pending messages.
+pub(super) async fn pending_batches(
    transaction: &mut SqliteTransaction<'_>,
-) -> Result<Option<SteamDestinationCheckpoint>, OutboxError> {
-   let stored: Option<(String, Option<i64>)> = sqlx::query_as(
-      "SELECT value, regression_batch_process_id FROM steam_destination_highwatermark
-       WHERE destination_highwatermark_id = 1",
+) -> Result<Vec<PendingBatch>, OutboxError> {
+   type RangeRow = (i64, Vec<u8>, String, String, Option<String>, bool);
+   let rows: Vec<RangeRow> = sqlx::query_as(
+      "WITH ranges AS (
+          SELECT w.*, b.batch_process_uuid,
+                 (s.name = 'successful' AND b.process_end IS NOT NULL
+                  AND p.name = 'steam' AND t.name = 'financial_ingestion') AS eligible
+          FROM steam_partner_highwatermark w
+          JOIN mer_batch_process b USING (batch_process_id)
+          JOIN mer_batch_process_status s USING (batch_process_status_id)
+          JOIN mer_batch_process_type t USING (batch_process_type_id)
+          JOIN mer_platform p USING (platform_id)
+       )
+       SELECT r.batch_process_id, r.batch_process_uuid, r.previous_value, r.value,
+              r.application_ids, r.eligible
+       FROM ranges r
+       WHERE r.partner_highwatermark_id = (
+          SELECT max(partner_highwatermark_id) FROM ranges WHERE eligible
+       )
+          OR EXISTS (SELECT 1 FROM mer_outbox_message m
+                     JOIN mer_delivery_state d USING (delivery_state_id)
+                     WHERE m.source_batch_process_id = r.batch_process_id AND d.name = 'pending')",
    )
-   .fetch_optional(&mut **transaction)
+   .fetch_all(&mut **transaction)
    .await?;
-   stored
-      .map(|(value, regression_batch_id)| {
-         Ok(SteamDestinationCheckpoint {
-            acknowledged: value
-               .parse()
-               .map_err(|_| OutboxError::InvalidSteamWatermark)?,
-            regression_batch_id,
+   rows
+      .into_iter()
+      .map(|(id, uuid, start, end, selection, eligible)| {
+         let start = start
+            .parse()
+            .map_err(|_| OutboxError::InvalidSteamWatermark)?;
+         let end = end
+            .parse()
+            .map_err(|_| OutboxError::InvalidSteamWatermark)?;
+         if start >= end {
+            return Err(OutboxError::InvalidSteamWatermark);
+         }
+         Ok(PendingBatch {
+            id,
+            uuid,
+            start,
+            end,
+            selection,
+            eligible,
          })
       })
-      .transpose()
+      .collect()
+}
+
+pub(super) async fn batch_messages(
+   transaction: &mut SqliteTransaction<'_>,
+   batch_id: i64,
+) -> Result<Vec<(String, String)>, OutboxError> {
+   Ok(sqlx::query_as(
+      "SELECT m.payload, d.name FROM mer_outbox_message m
+       JOIN mer_delivery_state d USING (delivery_state_id)
+       WHERE m.source_batch_process_id = ?1",
+   )
+   .bind(batch_id)
+   .fetch_all(&mut **transaction)
+   .await?)
+}
+
+pub(super) async fn batch_dates(
+   transaction: &mut SqliteTransaction<'_>,
+   batch_id: i64,
+) -> Result<Vec<String>, OutboxError> {
+   Ok(
+      sqlx::query_scalar("SELECT date FROM steam_collected_date WHERE batch_process_id = ?1")
+         .bind(batch_id)
+         .fetch_all(&mut **transaction)
+         .await?,
+   )
+}
+
+pub(super) async fn database_path(
+   transaction: &mut SqliteTransaction<'_>,
+) -> Result<String, sqlx::Error> {
+   sqlx::query_scalar("SELECT file FROM pragma_database_list WHERE name = 'main' AND file <> ''")
+      .fetch_one(&mut **transaction)
+      .await
+}
+
+pub(super) async fn destination_checkpoint(
+   transaction: &mut SqliteTransaction<'_>,
+   application_names: &HashSet<String>,
+) -> Result<Option<SteamDestinationCheckpoint>, OutboxError> {
+   let Some(row) = sqlx::query(
+      "SELECT value, verified_value, regression_batch_process_id, required_through, \
+       application_ids
+       FROM steam_destination_highwatermark WHERE destination_highwatermark_id = 1",
+   )
+   .fetch_optional(&mut **transaction)
+   .await?
+   else {
+      return Ok(None);
+   };
+   let ids: String = row.try_get("application_ids")?;
+   if ids != checkpoint_ids(transaction, application_names).await? {
+      return Err(OutboxError::SteamScopeMismatch);
+   }
+   let parse = |value: String| {
+      value
+         .parse::<u64>()
+         .map_err(|_| OutboxError::InvalidSteamWatermark)
+   };
+   let acknowledged = parse(row.try_get("value")?)?;
+   let verified = parse(row.try_get("verified_value")?)?;
+   let repair = match (
+      row.try_get("regression_batch_process_id")?,
+      row.try_get("required_through")?,
+   ) {
+      (None, None) => None,
+      (Some(batch_id), Some(value)) => {
+         Some(SteamRepair {
+            batch_id,
+            required_through: parse(value)?,
+         })
+      },
+      _ => return Err(OutboxError::InvalidSteamWatermark),
+   };
+   if verified > acknowledged
+      || repair.is_some_and(|r| r.required_through <= verified || r.required_through < acknowledged)
+   {
+      return Err(OutboxError::InvalidSteamWatermark);
+   }
+   Ok(Some(SteamDestinationCheckpoint {
+      verified,
+      acknowledged,
+      repair,
+   }))
+}
+
+async fn checkpoint_ids(
+   transaction: &mut SqliteTransaction<'_>,
+   names: &HashSet<String>,
+) -> Result<String, OutboxError> {
+   if names.is_empty() {
+      return selection_ids(&[]);
+   }
+   selection_ids(&configured_games(transaction, names).await?)
 }
 
 pub(super) async fn save_destination_checkpoint(
    transaction: &mut SqliteTransaction<'_>,
    checkpoint: SteamDestinationCheckpoint,
+   application_names: &HashSet<String>,
 ) -> Result<(), OutboxError> {
-   sqlx::query(
+   let ids = checkpoint_ids(transaction, application_names).await?;
+   let result = sqlx::query(
       "INSERT INTO steam_destination_highwatermark
-         (destination_highwatermark_id, value, regression_batch_process_id)
-       VALUES (1, ?1, ?2) ON CONFLICT (destination_highwatermark_id)
-       DO UPDATE SET value = excluded.value,
-                     regression_batch_process_id = excluded.regression_batch_process_id",
+         (destination_highwatermark_id, value, verified_value, regression_batch_process_id,
+          required_through, application_ids)
+       VALUES (1, ?1, ?2, ?3, ?4, ?5) ON CONFLICT (destination_highwatermark_id)
+       DO UPDATE SET value = excluded.value, verified_value = excluded.verified_value,
+                     regression_batch_process_id = excluded.regression_batch_process_id,
+                     required_through = excluded.required_through
+       WHERE application_ids = excluded.application_ids",
    )
    .bind(checkpoint.acknowledged.to_string())
-   .bind(checkpoint.regression_batch_id)
+   .bind(checkpoint.verified.to_string())
+   .bind(checkpoint.repair.map(|r| r.batch_id))
+   .bind(checkpoint.repair.map(|r| r.required_through.to_string()))
+   .bind(ids)
    .execute(&mut **transaction)
    .await?;
+   if result.rows_affected() == 0 {
+      return Err(OutboxError::SteamScopeMismatch);
+   }
+   Ok(())
+}
+
+pub(super) fn selection_ids(games: &[(i64, GameV1)]) -> Result<String, OutboxError> {
+   let ids = games
+      .iter()
+      .map(|entry| &entry.1.platform_game_id)
+      .collect::<Vec<_>>();
+   Ok(serde_json::to_string(&ids)?)
+}
+
+pub(super) async fn bind_selection(
+   transaction: &mut SqliteTransaction<'_>,
+   batch_id: i64,
+   ids: &str,
+) -> Result<(), OutboxError> {
+   sqlx::query(
+      "UPDATE steam_partner_highwatermark SET application_ids = ?2
+       WHERE batch_process_id = ?1",
+   )
+   .bind(batch_id)
+   .bind(ids)
+   .execute(&mut **transaction)
+   .await?;
+   Ok(())
+}
+
+pub(super) async fn supersede_pending(
+   transaction: &mut SqliteTransaction<'_>,
+   through: u64,
+   replacement: Option<i64>,
+) -> Result<(), OutboxError> {
+   let batches: Vec<(i64, String)> = sqlx::query_as(
+      "SELECT DISTINCT w.batch_process_id, w.value FROM steam_partner_highwatermark w
+       JOIN mer_outbox_message m ON m.source_batch_process_id = w.batch_process_id
+       JOIN mer_delivery_state d USING (delivery_state_id)
+       WHERE d.name = 'pending'",
+   )
+   .fetch_all(&mut **transaction)
+   .await?;
+   for (id, value) in batches {
+      let end = value
+         .parse::<u64>()
+         .map_err(|_| OutboxError::InvalidSteamWatermark)?;
+      if end <= through && Some(id) != replacement {
+         sqlx::query(
+            "UPDATE mer_outbox_message
+             SET delivery_state_id = (SELECT delivery_state_id FROM mer_delivery_state WHERE name \
+             = 'superseded'),
+                 superseded_by_batch_id = ?2
+             WHERE source_batch_process_id = ?1 AND delivery_state_id =
+                (SELECT delivery_state_id FROM mer_delivery_state WHERE name = 'pending')",
+         )
+         .bind(id)
+         .bind(replacement)
+         .execute(&mut **transaction)
+         .await?;
+      }
+   }
+   if let Some(id) = replacement {
+      sqlx::query(
+         "UPDATE steam_partner_highwatermark SET repair_reason =
+            (SELECT CASE WHEN value != verified_value THEN 'destination_regression' ELSE \
+          'pending_gap' END
+             FROM steam_destination_highwatermark)
+          WHERE batch_process_id = ?1",
+      )
+      .bind(id)
+      .execute(&mut **transaction)
+      .await?;
+   }
    Ok(())
 }
 

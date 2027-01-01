@@ -552,21 +552,27 @@ http get $"https://partner.steam-api.com/IPartnerFinancialsService/GetAppWishlis
 Sales dates use Pacific Time; wishlist dates use GMT. Accepted date formats: `YYYY-MM-DD`,
 `YYYY/MM/DD`, `YYYYMMDD`. Pass changed-date strings unchanged into sales requests.
 
-Start discovery at the greater of the locally committed watermark and the highest verified
-destination watermark. Remember destination acknowledgements across restarts, including polls
-with no changed dates. A fresh reply below the saved acknowledgement or confirming its
-absence blocks ingestion. Only a poll that observed the latest regression before requesting
-confirmation can resume ingestion at the saved value or higher.
-This block survives restarts and outages. Local progress can lead while deliveries are pending.
-During an outage, either stored watermark permits discovery if reconciliation is clear.
-Start at zero when the destination confirms it has no checkpoint and neither watermark
-is stored. An invalid checkpoint fails the batch.
+Start discovery at the verified destination position, or at local progress if a complete
+pending chain connects the two. A confirmed absence means zero. A gap or a regression
+requires recollection from the verified position through at least the highest required
+watermark, including prior acknowledgements and outstanding work. A repair that reaches
+the previous local watermark still queues a fresh batch.
+
+Bind each destination checkpoint to the resolved AppIDs, including polls without changes.
+A fresh installation can resolve names from its first sales pages before committing that
+checkpoint. Reject a different selection before using saved progress.
+
+Acquire exclusive repair ownership and persist the claim before making Steam requests.
+During an outage, use saved progress and honor any outstanding repair. Retry later when
+no safe starting position is available.
+An invalid checkpoint fails the batch. Only a request that observed the latest repair
+before contacting the destination can resolve it with a new observation.
 
 For each changed date, restart its sales cursor at zero and follow `max_id` until it equals
 the requested cursor. Reject duplicate sales aggregates within a date using
 [Valve's identifying fields](https://partner.steamgames.com/doc/webapi/IPartnerFinancialsService#GetDetailedSales).
 Lookup metadata can arrive on a final page without sales. Before replacing any dates, check
-the local checkpoint and discovery starting point again under the write lock. Discard stale
+local progress, destination evidence, pending coverage and the repair claim under the write lock. Discard stale
 collections and let the next poll rediscover the changes.
 
 Replace the entire date, including deleted rows. Wishlist refreshes cover open dates.
@@ -574,7 +580,8 @@ Closed dates need no repeated retrieval.
 
 Financial ingestion commits replacements, the partner checkpoint, the complete
 [envelope sequence](../../../meridian-store/README.md#steam-financial-envelopes) and successful
-batch closure atomically. Page results must be complete before advancing that checkpoint.
+batch closure atomically. A repair also supersedes overlapping pending work and releases
+the hold in that transaction. Page results must be complete before advancing that checkpoint.
 HTTP failures and decode failures must not become successful empty results.
 Define typed requests, responses, and errors
 when adding methods to `SteamClient`; do not expose an arbitrary endpoint interface.

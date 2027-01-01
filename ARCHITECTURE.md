@@ -85,8 +85,8 @@ It carries credentials and lets the producer check out a connection for ad-hoc
 SQL or begin a write transaction from the engine's outbox. The engine passes the context at
 the start of each poll. The context encapsulates the outbox reference. `SteamSource` owns an
 injected `SteamClient`, `SteamDestination`, `Box<dyn SteamIngest>`, and `BatchProcessHandler`.
-`SteamIngest` extends `Ingest` with partner checkpoints, destination acknowledgements and
-sales date replacement. `SqliteSteamIngest` implements both traits. Batch operations, ad-hoc
+`SteamIngest` extends `Ingest` with partner checkpoints, destination acknowledgements,
+pending coverage, supersession and sales date replacement. `SqliteSteamIngest` implements both traits. Batch operations, ad-hoc
 SQL and `Ingest::enqueue_messages` can share the caller's transaction. Opening a batch
 returns a `BatchProcessIdentity` with the local integer primary key and a UUIDv4 stored
 as 16 bytes in the same row. Local foreign keys use the integer.
@@ -99,14 +99,24 @@ contract supplies the acknowledged watermark. The adapter releases its local con
 making network requests. A failed batch links a sanitized error code and message in the same
 transaction as the end time.
 
-The source persists the highest verified destination acknowledgement separately from the
-local ingestion checkpoint. A destination response below that acknowledgement or confirming
-its absence records the batch ID of the latest regression. The source blocks discovery,
-offline retries and in-flight writes until a poll that observed that regression at batch
-opening confirms at least the saved acknowledgement. A delayed reply cannot clear a
-regression recorded after its batch opened.
-Otherwise, discovery uses the greater of the stored values, even during a destination outage.
-The source rechecks both local progress and the discovery start under the finalization write lock.
+The source distinguishes the latest verified destination position, the highest acknowledgement
+and local collection progress. A verified absence starts at zero. A complete chain of pending
+batches lets discovery continue at local progress while the destination lags. A gap or a
+regression selects recollection from the verified position through at least the highest
+required progress. The store takes a nonblocking exclusive lock on a file beside the database.
+The source commits the repair target and claiming financial batch ID before contacting Steam.
+A competing poll with the same evidence leaves that claim intact. A changed destination
+position invalidates work based on the old start. Cancellation or process exit releases the
+file lock so a retry can claim the durable repair. A delayed destination reply cannot
+resolve a repair recorded after its batch opened.
+
+During a destination outage, the source uses saved evidence, including any outstanding
+repair. Without a saved destination position, it needs local progress to start. Invalid
+observations fail the poll. The injected destination is responsible for verifying the partner
+and selection. The store binds the destination checkpoint to sorted AppIDs even on a
+no-change poll. If a fresh installation needs sales data to resolve the selection, the first
+batch binds its checkpoint atomically with its envelopes. An unresolved selection cannot
+establish a reusable checkpoint.
 
 When the watermark advances, `collect_changed_dates` uses `buffer_unordered` to run up to
 four date collectors per financial batch. Each completion frees a slot for another date.
@@ -123,7 +133,8 @@ until collection completes.
 After discovery advances, `finalize_financial_data` rejects a stale collection before replacing
 any dates, even if the collection ends at a higher watermark. It writes partner sales dates in calendar
 order and stores the requested and returned watermarks. It queues the selected applications'
-financial operations and closes the batch successfully in that same transaction. A failure
+financial operations and closes the batch successfully in that same transaction. A repair
+also supersedes overlapping pending messages and clears the hold in that transaction. A failure
 rolls back these writes before the source records the failed batch. A verified empty date
 produces explicit clears. An advancing checkpoint with an explicit empty date list produces
 one envelope with no operations. An unchanged checkpoint queues nothing.
@@ -155,14 +166,17 @@ SyncEngine
 
 SteamSource::poll (injected source)
   └──► financial_ingestion
-         ├──► BatchProcessHandler → open financial batch → snapshot destination state → commit
+         ├──► BatchProcessHandler → open financial batch → check scope and snapshot destination → commit
          ├──► SteamDestination → request verified progress
          ├──► discovery_checkpoint → short write transaction
-         │      ├──► dyn SteamIngest → recheck acknowledgement and regression batch ID
-         │      └──► commit acknowledgement and reconciliation state
-         ├──► reconciliation required → fail before Steam requests
+         │      ├──► dyn SteamIngest → check saved observation and pending coverage
+         │      ├──► Continue → use verified progress or complete local coverage
+         │      └──► Recollect → try exclusive repair file lock
+         │             ├──► busy → record any changed position and retry later
+         │             └──► acquired → commit claim and target → start at verified position
          ├──► collect_financial_data
          │      ├──► SteamClient → GetChangedDatesForPartner
+         │      ├──► repair below target → fail with hold intact
          │      └──► advanced → collect_changed_dates → up to 4 concurrent dates
          │             └──► collect_detailed_sales → SteamClient → GetDetailedSales
          │                    └──► check aggregate keys and merge lookups until max_id = highwatermark_id
@@ -170,11 +184,12 @@ SteamSource::poll (injected source)
          ├──► finalize_financial_data → one transaction
          │      ├──► unchanged, no dates → close successful_no_change → commit
          │      └──► advanced
-         │             ├──► recheck reconciliation state and progress under the write lock
+         │             ├──► recheck progress, coverage and repair claim under the write lock
          │             ├──► replace_sales_date → record count and replace partner sales for each date
          │             ├──► insert_watermark → discovery range
-         │             ├──► enqueue_messages → resolve names and verify partner counts
+         │             ├──► enqueue_messages → resolve AppIDs and bind any deferred checkpoint
          │             │      └──► group by AppID and date → sequence envelopes → pending outbox rows
+         │             ├──► repair → supersede overlapping messages → clear hold
          │             └──► BatchProcessHandler → close successful → commit
          └──► collection or finalization error → roll back pending writes
                 └──► close failed with linked error → commit

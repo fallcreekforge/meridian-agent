@@ -51,6 +51,9 @@ pub use ingest::{
       SteamDestinationCheckpoint,
       SteamDiscount,
       SteamIngest,
+      SteamPendingCoverage,
+      SteamRepair,
+      SteamRepairGuard,
       SteamSale,
       SteamSalesDate,
    },
@@ -209,6 +212,10 @@ pub enum OutboxError {
    EnvelopeTooLarge,
    #[error("The database contains an invalid registered agent ID.")]
    InvalidRegisteredAgentId(#[source] uuid::Error),
+   #[error("Could not lock the Steam financial repair.")]
+   SteamRepairLock(#[source] io::Error),
+   #[error("The Steam application selection differs from the saved financial scope.")]
+   SteamScopeMismatch,
    #[error("The stored Steam partner watermark is invalid.")]
    InvalidSteamWatermark,
    #[error("Steam sales data cannot be stored for this application or date.")]

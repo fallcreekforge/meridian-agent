@@ -91,6 +91,11 @@ CREATE TABLE IF NOT EXISTS mer_outbox_message (
     source_batch_process_id INTEGER NOT NULL,
     payload                 TEXT NOT NULL,
     delivery_state_id       INTEGER NOT NULL,
+    superseded_by_batch_id  INTEGER,
+
+    FOREIGN KEY (superseded_by_batch_id) REFERENCES mer_batch_process (
+        batch_process_id
+    ),
 
     FOREIGN KEY (source_batch_process_id) REFERENCES mer_batch_process (
         batch_process_id
@@ -111,11 +116,15 @@ CREATE TABLE IF NOT EXISTS steam_destination_highwatermark (
         destination_highwatermark_id = 1
     ),
     value                        TEXT NOT NULL,
+    verified_value               TEXT NOT NULL,
+    application_ids              TEXT NOT NULL,
     regression_batch_process_id  INTEGER,
+    required_through             TEXT,
     requires_reconciliation      INTEGER GENERATED ALWAYS AS (
         regression_batch_process_id IS NOT NULL
     ) VIRTUAL,
 
+    CHECK ((regression_batch_process_id IS NULL) = (required_through IS NULL)),
     FOREIGN KEY (regression_batch_process_id) REFERENCES mer_batch_process (
         batch_process_id
     )
@@ -127,6 +136,8 @@ CREATE TABLE IF NOT EXISTS steam_partner_highwatermark (
     value                    TEXT NOT NULL,
 
     batch_process_id         INTEGER NOT NULL UNIQUE,
+    application_ids          TEXT,
+    repair_reason            TEXT,
 
     FOREIGN KEY (batch_process_id) REFERENCES mer_batch_process (
         batch_process_id

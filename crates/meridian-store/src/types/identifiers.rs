@@ -42,6 +42,12 @@ impl From<AgentId> for Uuid {
 #[serde(transparent)]
 pub struct MessageId(Uuid);
 
+impl From<MessageId> for Uuid {
+   fn from(value: MessageId) -> Self {
+      value.0
+   }
+}
+
 impl From<Uuid> for MessageId {
    fn from(value: Uuid) -> Self {
       Self(value)

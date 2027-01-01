@@ -54,6 +54,8 @@ use meridian_store::{
    SqliteTransaction,
    SteamDestinationCheckpoint,
    SteamIngest,
+   SteamPendingCoverage,
+   SteamRepairGuard,
    SteamSalesDate,
 };
 use tokio::{
@@ -105,6 +107,7 @@ impl SteamIngest for FixedWatermark {
    async fn destination_checkpoint(
       &self,
       _transaction: &mut SqliteTransaction<'_>,
+      _application_names: &HashSet<String>,
    ) -> Result<Option<SteamDestinationCheckpoint>, OutboxError> {
       Ok(None)
    }
@@ -113,8 +116,37 @@ impl SteamIngest for FixedWatermark {
       &self,
       _transaction: &mut SqliteTransaction<'_>,
       _checkpoint: SteamDestinationCheckpoint,
+      _application_names: &HashSet<String>,
    ) -> Result<(), OutboxError> {
       panic!("An offline poll must not change the destination checkpoint")
+   }
+
+   async fn try_claim_repair(
+      &self,
+      _transaction: &mut SqliteTransaction<'_>,
+   ) -> Result<Option<SteamRepairGuard>, OutboxError> {
+      unreachable!("No repair required")
+   }
+
+   async fn pending_coverage(
+      &self,
+      _transaction: &mut SqliteTransaction<'_>,
+      _from: u64,
+      _names: &HashSet<String>,
+   ) -> Result<SteamPendingCoverage, OutboxError> {
+      Ok(SteamPendingCoverage {
+         through:  self.0,
+         complete: true,
+      })
+   }
+
+   async fn supersede_pending(
+      &self,
+      _transaction: &mut SqliteTransaction<'_>,
+      _through: u64,
+      _replacement: Option<i64>,
+   ) -> Result<(), OutboxError> {
+      unreachable!("No verified destination")
    }
 
    async fn insert_watermark(
@@ -265,21 +297,166 @@ async fn poll_can_use_an_injected_watermark_without_a_stored_checkpoint() {
 }
 
 #[tokio::test]
-async fn poll_uses_the_greatest_committed_watermark_without_advancing_it() {
+async fn a_complete_chain_allows_collection_and_a_gap_requires_atomic_replacement() {
+   type DeliveryRow = (String, String, String, Option<i64>, i64);
+   let (database, outbox) = Database::open("chain").await;
+   register(&outbox).await;
+   let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+   let names = HashSet::from([String::from("Synthetic game")]);
+   let context = || ProducerContext::new(&credentials, &outbox, &names);
+   for (from, end) in [(80, 85), (85, 90), (90, 100)] {
+      source(Ok(Some(80)), Some(from), Some(end), &[])
+         .poll(context())
+         .await
+         .unwrap();
+   }
+   sqlx::query("DELETE FROM mer_outbox_message WHERE outbox_message_id = 2")
+      .execute(&mut *outbox.connection().await.unwrap())
+      .await
+      .unwrap();
+   let result = source(Ok(Some(80)), Some(80), Some(99), &[])
+      .poll(context())
+      .await;
+   assert!(matches!(
+      result,
+      Err(ProducerError::Steam(SteamError::IncompleteRepair {
+         steam:            99,
+         required_through: 100,
+      }))
+   ));
+   sqlx::query(
+      "CREATE TRIGGER reject_replacement BEFORE INSERT ON mer_outbox_message
+                BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END",
+   )
+   .execute(&mut *outbox.connection().await.unwrap())
+   .await
+   .unwrap();
+   let result = source(Ok(Some(80)), Some(80), Some(100), &["2025/05/04"])
+      .poll(context())
+      .await;
+   assert!(matches!(
+      result,
+      Err(ProducerError::Steam(SteamError::Persistence(
+         OutboxError::Sqlx(_)
+      )))
+   ));
+   let state: (bool, i64, i64, i64) = sqlx::query_as(
+      "SELECT requires_reconciliation,
+              (SELECT count(*) FROM steam_collected_date),
+              (SELECT count(*) FROM steam_partner_highwatermark),
+              (SELECT count(*) FROM mer_outbox_message JOIN mer_delivery_state USING \
+       (delivery_state_id)
+               WHERE name = 'pending')
+       FROM steam_destination_highwatermark",
+   )
+   .fetch_one(&mut *outbox.connection().await.unwrap())
+   .await
+   .unwrap();
+   assert_eq!(state, (true, 0, 3, 2));
+   sqlx::query("DROP TRIGGER reject_replacement")
+      .execute(&mut *outbox.connection().await.unwrap())
+      .await
+      .unwrap();
+   drop(outbox);
+
+   let reopened = Outbox::open(database.0.join("test.db")).await.unwrap();
+   let context = || ProducerContext::new(&credentials, &reopened, &names);
+   let offline = Err(DestinationWatermarkError::Unavailable);
+   source(offline, Some(80), Some(100), &[])
+      .poll(context())
+      .await
+      .unwrap();
+   let rows: Vec<DeliveryRow> = sqlx::query_as(
+      "SELECT w.previous_value, w.value, d.name, m.superseded_by_batch_id, w.batch_process_id
+       FROM mer_outbox_message m JOIN mer_delivery_state d USING (delivery_state_id)
+       JOIN steam_partner_highwatermark w ON w.batch_process_id = m.source_batch_process_id
+       ORDER BY m.outbox_message_id",
+   )
+   .fetch_all(&mut *reopened.connection().await.unwrap())
+   .await
+   .unwrap();
+   assert_eq!(rows.len(), 3);
+   let replacement = rows[2].4;
+   assert_eq!(
+      rows[2],
+      (
+         "80".into(),
+         "100".into(),
+         "pending".into(),
+         None,
+         replacement
+      )
+   );
+   for row in &rows[..2] {
+      assert_eq!(row.2, "superseded");
+      assert_eq!(row.3, Some(replacement));
+   }
+   source(Ok(Some(80)), Some(100), Some(101), &[])
+      .poll(context())
+      .await
+      .unwrap();
+}
+
+#[tokio::test]
+async fn a_restore_recollects_even_when_the_original_chain_is_intact() {
+   let (_database, outbox) = Database::open("restore").await;
+   register(&outbox).await;
+   let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+   let names = HashSet::from([String::from("Synthetic game")]);
+   let context = || ProducerContext::new(&credentials, &outbox, &names);
+   source(Ok(Some(80)), Some(80), Some(100), &[])
+      .poll(context())
+      .await
+      .unwrap();
+   source(Ok(Some(100)), Some(100), Some(110), &[])
+      .poll(context())
+      .await
+      .unwrap();
+   source(Ok(Some(80)), Some(80), Some(110), &[])
+      .poll(context())
+      .await
+      .unwrap();
+   source(Ok(Some(80)), Some(110), Some(110), &[])
+      .poll(context())
+      .await
+      .unwrap();
+   let state: (String, String, bool, String) = sqlx::query_as(
+      "SELECT value, verified_value, requires_reconciliation,
+              (SELECT repair_reason FROM steam_partner_highwatermark ORDER BY \
+       partner_highwatermark_id DESC LIMIT 1)
+       FROM steam_destination_highwatermark",
+   )
+   .fetch_one(&mut *outbox.connection().await.unwrap())
+   .await
+   .unwrap();
+   assert_eq!(
+      state,
+      (
+         "100".into(),
+         "80".into(),
+         false,
+         "destination_regression".into()
+      )
+   );
+}
+
+#[tokio::test]
+async fn a_watermark_without_messages_requires_recollection() {
    let (_database, outbox) = Database::open("advance").await;
    let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
-   let names = HashSet::new();
+   register(&outbox).await;
+   let names = HashSet::from([String::from("Synthetic game")]);
    checkpoint(&outbox, "9", Some(BatchOutcome::Successful)).await;
    checkpoint(&outbox, "10", Some(BatchOutcome::Successful)).await;
    checkpoint(&outbox, "999", None).await;
-   for (destination, expected) in [
-      (Ok(Some(8)), 10),
-      (Err(DestinationWatermarkError::Unavailable), 10),
-      (Ok(Some(12)), 12),
-      (Ok(Some(12)), 12),
-      (Err(DestinationWatermarkError::Unavailable), 12),
+   for (destination, expected, end) in [
+      (Ok(Some(8)), 8, 10),
+      (Err(DestinationWatermarkError::Unavailable), 10, 10),
+      (Ok(Some(12)), 12, 12),
+      (Ok(Some(12)), 12, 12),
+      (Err(DestinationWatermarkError::Unavailable), 12, 12),
    ] {
-      source(destination, Some(expected), Some(expected), &[])
+      source(destination, Some(expected), Some(end), &[])
          .poll(ProducerContext::new(&credentials, &outbox, &names))
          .await
          .unwrap();
@@ -291,7 +468,7 @@ async fn poll_uses_the_greatest_committed_watermark_without_advancing_it() {
    .fetch_one(&mut *outbox.connection().await.unwrap())
    .await
    .unwrap();
-   assert_eq!(counts, (3, 0));
+   assert_eq!(counts, (4, 1));
 }
 
 #[tokio::test]
@@ -335,6 +512,86 @@ async fn register(outbox: &Outbox) {
    .execute(&mut *outbox.connection().await.unwrap())
    .await
    .unwrap();
+}
+
+#[tokio::test]
+async fn a_checkpoint_without_messages_is_bound_to_the_original_app_ids() {
+   let (database, outbox) = Database::open("scope").await;
+   register(&outbox).await;
+   let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+   let original = HashSet::from([String::from("Synthetic game")]);
+   source(Ok(Some(80)), Some(80), Some(80), &[])
+      .poll(ProducerContext::new(&credentials, &outbox, &original))
+      .await
+      .unwrap();
+   drop(outbox);
+
+   let reopened = Outbox::open(database.0.join("test.db")).await.unwrap();
+   sqlx::query(
+      "INSERT INTO mer_application (steam_app_id, steam_app_name) VALUES (43, 'Another game')",
+   )
+   .execute(&mut *reopened.connection().await.unwrap())
+   .await
+   .unwrap();
+   let changed = HashSet::from([String::from("Another game")]);
+   for destination in [Err(DestinationWatermarkError::Unavailable), Ok(Some(90))] {
+      let result = source(destination, None, None, &[])
+         .poll(ProducerContext::new(&credentials, &reopened, &changed))
+         .await;
+      assert!(matches!(
+         result,
+         Err(ProducerError::Steam(SteamError::ScopeMismatch))
+      ));
+   }
+   let offline = Err(DestinationWatermarkError::Unavailable);
+   source(offline, Some(80), Some(80), &[])
+      .poll(ProducerContext::new(&credentials, &reopened, &original))
+      .await
+      .unwrap();
+   sqlx::query("UPDATE mer_application SET steam_app_id = 44 WHERE steam_app_id = 42")
+      .execute(&mut *reopened.connection().await.unwrap())
+      .await
+      .unwrap();
+   let result = source(offline, None, None, &[])
+      .poll(ProducerContext::new(&credentials, &reopened, &original))
+      .await;
+   assert!(matches!(
+      result,
+      Err(ProducerError::Steam(SteamError::ScopeMismatch))
+   ));
+}
+
+#[tokio::test]
+async fn offline_local_progress_also_requires_the_original_selection() {
+   let (_database, outbox) = Database::open("local-scope").await;
+   register(&outbox).await;
+   let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+   let original = HashSet::from([String::from("Synthetic game")]);
+   source(Ok(Some(80)), Some(80), Some(85), &[])
+      .poll(ProducerContext::new(&credentials, &outbox, &original))
+      .await
+      .unwrap();
+   sqlx::raw_sql(
+      "DELETE FROM steam_destination_highwatermark;
+                  INSERT INTO mer_application (steam_app_id, steam_app_name) VALUES (43, 'Another \
+       game');",
+   )
+   .execute(&mut *outbox.connection().await.unwrap())
+   .await
+   .unwrap();
+   let changed = HashSet::from([String::from("Another game")]);
+   let offline = Err(DestinationWatermarkError::Unavailable);
+   let result = source(offline, None, None, &[])
+      .poll(ProducerContext::new(&credentials, &outbox, &changed))
+      .await;
+   assert!(matches!(
+      result,
+      Err(ProducerError::Steam(SteamError::ScopeMismatch))
+   ));
+   source(offline, Some(85), Some(86), &[])
+      .poll(ProducerContext::new(&credentials, &outbox, &original))
+      .await
+      .unwrap();
 }
 
 #[tokio::test]
@@ -382,6 +639,15 @@ async fn a_verified_destination_floor_survives_reopen_with_or_without_local_coll
    }
 }
 
+async fn assert_failed_repair(steam: SteamSource, context: ProducerContext<'_>) {
+   assert!(matches!(
+      steam.poll(context).await,
+      Err(ProducerError::Steam(SteamError::Client(
+         SteamClientError::Unavailable
+      )))
+   ));
+}
+
 async fn assert_regression(steam: SteamSource, context: ProducerContext<'_>) {
    assert!(matches!(
       steam.poll(context).await,
@@ -392,7 +658,7 @@ async fn assert_regression(steam: SteamSource, context: ProducerContext<'_>) {
 }
 
 #[tokio::test]
-async fn confirmed_regression_blocks_offline_retries_until_reverified() {
+async fn failed_repair_survives_offline_reopen_until_reverified() {
    let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
    let names = HashSet::from([String::from("Synthetic game")]);
    for (reply, restored) in [(Some(9), 12), (None, 14)] {
@@ -403,8 +669,8 @@ async fn confirmed_regression_blocks_offline_retries_until_reverified() {
          .poll(context())
          .await
          .unwrap();
-      assert_regression(
-         source(Ok(reply), None, Some(13), &["2025/05/04"]),
+      assert_failed_repair(
+         source(Ok(reply), Some(reply.unwrap_or_default()), None, &[]),
          context(),
       )
       .await;
@@ -412,12 +678,12 @@ async fn confirmed_regression_blocks_offline_retries_until_reverified() {
 
       let reopened = Outbox::open(database.0.join("test.db")).await.unwrap();
       let context = || ProducerContext::new(&credentials, &reopened, &names);
-      assert_regression(
+      assert_failed_repair(
          source(
             Err(DestinationWatermarkError::Unavailable),
+            Some(reply.unwrap_or_default()),
             None,
-            Some(13),
-            &["2025/05/04"],
+            &[],
          ),
          context(),
       )
@@ -428,7 +694,7 @@ async fn confirmed_regression_blocks_offline_retries_until_reverified() {
                  (SELECT count(*) FROM steam_collected_date),
                  (SELECT count(*) FROM mer_outbox_message),
                  (SELECT count(*) FROM mer_error
-                  WHERE error_code = 'DESTINATION_WATERMARK_REGRESSION')
+                  WHERE error_code = 'STEAM_SERVICE_UNAVAILABLE')
           FROM steam_destination_highwatermark",
       )
       .fetch_one(&mut *reopened.connection().await.unwrap())
@@ -474,8 +740,8 @@ async fn regression_preserves_pending_messages_and_local_progress_can_lead() {
       .fetch_one(&mut *outbox.connection().await.unwrap())
       .await
       .unwrap();
-   assert_regression(source(Ok(None), None, Some(14), &[]), context()).await;
-   assert_regression(source(Ok(Some(11)), None, Some(14), &[]), context()).await;
+   assert_failed_repair(source(Ok(None), Some(0), None, &[]), context()).await;
+   assert_failed_repair(source(Ok(Some(11)), Some(11), None, &[]), context()).await;
    let messages: Vec<String> = sqlx::query_scalar(pending)
       .fetch_all(&mut *outbox.connection().await.unwrap())
       .await
@@ -512,7 +778,7 @@ async fn a_delayed_destination_reply_cannot_clear_a_newer_regression() {
          .await
          .unwrap();
       if already_blocked {
-         assert_regression(source(Ok(None), None, None, &[]), context()).await;
+         assert_failed_repair(source(Ok(None), Some(0), None, &[]), context()).await;
       }
       let pause = Arc::new(Barrier::new(2));
       let late = SteamSource::builder()
@@ -528,14 +794,19 @@ async fn a_delayed_destination_reply_cannot_clear_a_newer_regression() {
       timeout(Duration::from_secs(5), async {
          tokio::join!(assert_regression(late, context()), async {
             pause.wait().await;
-            assert_regression(source(Ok(Some(9)), None, None, &[]), context()).await;
+            assert_failed_repair(source(Ok(Some(9)), Some(9), None, &[]), context()).await;
             pause.wait().await;
          });
       })
       .await
       .unwrap();
-      assert_regression(
-         source(Err(DestinationWatermarkError::Unavailable), None, None, &[]),
+      assert_failed_repair(
+         source(
+            Err(DestinationWatermarkError::Unavailable),
+            Some(9),
+            None,
+            &[],
+         ),
          context(),
       )
       .await;
@@ -601,7 +872,8 @@ impl SteamClient for OverlappingClient {
          });
       }
       let page = format!(
-         r#"{{"max_id":1,"results":[{{"partnerid":7,"date":"2025/05/04",
+         r#"{{"max_id":1,"app_info":[{{"appid":42,"app_name":"Synthetic game"}}],
+         "results":[{{"partnerid":7,"date":"2025/05/04",
          "line_item_type":"MicroTxn","appid":42,"gross_units_sold":{}}}]}}"#,
          self.next,
       );
@@ -615,10 +887,126 @@ impl SteamClient for OverlappingClient {
 fn overlapping_source(pause: Option<Arc<Barrier>>, next: u64) -> SteamSource {
    SteamSource::builder()
       .client(Box::new(OverlappingClient { pause, next }))
-      .destination(Box::new(Destination(Ok(None))))
+      .destination(Box::new(Destination(Ok(Some(10)))))
       .ingest(Box::new(SqliteSteamIngest))
       .batch_processes(BatchProcessHandler)
       .build()
+}
+
+#[tokio::test]
+async fn a_fresh_collection_can_resolve_its_checkpoint_scope_from_sales() {
+   let (_database, outbox) = Database::open("first-sales").await;
+   register(&outbox).await;
+   sqlx::query("DELETE FROM mer_application")
+      .execute(&mut *outbox.connection().await.unwrap())
+      .await
+      .unwrap();
+   let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+   let names = HashSet::from([String::from("Synthetic game")]);
+   overlapping_source(None, 12)
+      .poll(ProducerContext::new(&credentials, &outbox, &names))
+      .await
+      .unwrap();
+   let ids: String =
+      sqlx::query_scalar("SELECT application_ids FROM steam_destination_highwatermark")
+         .fetch_one(&mut *outbox.connection().await.unwrap())
+         .await
+         .unwrap();
+   assert_eq!(ids, r#"["42"]"#);
+}
+
+#[tokio::test]
+async fn a_live_repair_cannot_be_displaced_and_cancellation_releases_ownership() {
+   for cancel in [false, true] {
+      let (database, outbox) = Database::open("repair-owner").await;
+      register(&outbox).await;
+      let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+      let names = HashSet::from([String::from("Synthetic game")]);
+      checkpoint(&outbox, "12", Some(BatchOutcome::Successful)).await;
+      let other = Outbox::open(database.0.join("test.db")).await.unwrap();
+      let pause = Arc::new(Barrier::new(2));
+      let owner = overlapping_source(Some(Arc::clone(&pause)), 15);
+      timeout(Duration::from_secs(5), async {
+         let mut poll = Box::pin(owner.poll(ProducerContext::new(&credentials, &outbox, &names)));
+         tokio::select! {
+            _ = pause.wait() => {},
+            result = &mut poll => panic!("Repair finished before reaching Steam: {result:?}"),
+         }
+         for reply in [Ok(Some(10)), Err(DestinationWatermarkError::Unavailable)] {
+            let result = source(reply, None, None, &[])
+               .poll(ProducerContext::new(&credentials, &other, &names))
+               .await;
+            assert!(matches!(
+               result,
+               Err(ProducerError::Steam(SteamError::RepairInProgress))
+            ));
+         }
+         if cancel {
+            drop(poll);
+            let reopened = Outbox::open(database.0.join("test.db")).await.unwrap();
+            source(
+               Err(DestinationWatermarkError::Unavailable),
+               Some(10),
+               Some(15),
+               &[],
+            )
+            .poll(ProducerContext::new(&credentials, &reopened, &names))
+            .await
+            .unwrap();
+         } else {
+            let (result, _) = tokio::join!(poll, pause.wait());
+            result.unwrap();
+         }
+      })
+      .await
+      .unwrap();
+      let state: (bool, i64) = sqlx::query_as(
+         "SELECT requires_reconciliation, (SELECT count(*) FROM mer_outbox_message)
+          FROM steam_destination_highwatermark",
+      )
+      .fetch_one(&mut *other.connection().await.unwrap())
+      .await
+      .unwrap();
+      assert_eq!(state, (false, 1));
+   }
+}
+
+#[tokio::test]
+async fn a_changed_destination_invalidates_an_in_flight_repair() {
+   let (_database, outbox) = Database::open("repair-moved").await;
+   register(&outbox).await;
+   let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
+   let names = HashSet::from([String::from("Synthetic game")]);
+   let context = || ProducerContext::new(&credentials, &outbox, &names);
+   checkpoint(&outbox, "12", Some(BatchOutcome::Successful)).await;
+   let pause = Arc::new(Barrier::new(2));
+   let owner = overlapping_source(Some(Arc::clone(&pause)), 15);
+   let (result, ()) = timeout(Duration::from_secs(5), async {
+      tokio::join!(owner.poll(context()), async {
+         pause.wait().await;
+         let competing = source(Ok(Some(11)), None, None, &[]).poll(context()).await;
+         assert!(matches!(
+            competing,
+            Err(ProducerError::Steam(SteamError::RepairInProgress))
+         ));
+         pause.wait().await;
+      })
+   })
+   .await
+   .unwrap();
+   assert!(matches!(
+      result,
+      Err(ProducerError::Steam(SteamError::StaleCollection))
+   ));
+   source(
+      Err(DestinationWatermarkError::Unavailable),
+      Some(11),
+      Some(12),
+      &[],
+   )
+   .poll(context())
+   .await
+   .unwrap();
 }
 
 async fn assert_stale_poll(outbox: &Outbox, winner: SteamSource, late_end: u64) {
@@ -655,15 +1043,20 @@ async fn a_regression_blocks_in_flight_writes_even_when_local_progress_still_lea
    let pause = Arc::new(Barrier::new(2));
    let late = overlapping_source(Some(Arc::clone(&pause)), 13);
    timeout(Duration::from_secs(5), async {
-      tokio::join!(assert_regression(late, context()), async {
-         pause.wait().await;
-         source(Ok(Some(9)), Some(10), Some(10), &[])
-            .poll(context())
-            .await
-            .unwrap();
-         assert_regression(source(Ok(Some(8)), None, Some(12), &[]), context()).await;
-         pause.wait().await;
-      });
+      tokio::join!(
+         async {
+            assert!(matches!(
+               late.poll(context()).await,
+               Err(ProducerError::Steam(SteamError::StaleCollection))
+            ));
+         },
+         async {
+            pause.wait().await;
+            assert_failed_repair(source(Ok(Some(9)), Some(9), None, &[]), context()).await;
+            assert_failed_repair(source(Ok(Some(8)), Some(8), None, &[]), context()).await;
+            pause.wait().await;
+         }
+      );
    })
    .await
    .unwrap();
@@ -800,7 +1193,7 @@ async fn unresolved_scope_rolls_back_date_replacement_and_fails_the_batch() {
    .unwrap();
    let credentials = Credentials(SecretString::from("SYNTHETIC_KEY"));
    let names = HashSet::from([String::from("Unknown game")]);
-   let result = source(Ok(None), Some(42), Some(43), &["2025/05/04"])
+   let result = source(Ok(Some(42)), Some(42), Some(43), &["2025/05/04"])
       .poll(ProducerContext::new(&credentials, &outbox, &names))
       .await;
    assert!(matches!(
@@ -829,6 +1222,11 @@ async fn failures_end_the_batch_and_link_a_safe_error_without_advancing() {
    for (local, steam, code) in [
       (
          None,
+         source(Err(DestinationWatermarkError::Unavailable), None, None, &[]),
+         "DESTINATION_WATERMARK_UNAVAILABLE",
+      ),
+      (
+         None,
          source(Ok(None), Some(0), Some(10), &["2025/05/04"]),
          "STEAM_AGENT_NOT_REGISTERED",
       ),
@@ -836,11 +1234,6 @@ async fn failures_end_the_batch_and_link_a_safe_error_without_advancing() {
          None,
          source(Ok(None), Some(0), Some(u64::MAX), &[]),
          "STEAM_AGENT_NOT_REGISTERED",
-      ),
-      (
-         None,
-         source(Err(DestinationWatermarkError::Unavailable), None, None, &[]),
-         "DESTINATION_WATERMARK_UNAVAILABLE",
       ),
       (
          None,
